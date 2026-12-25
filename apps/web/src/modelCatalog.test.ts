@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import type { ModelCatalogState } from "./domain";
 import {
+  resolveEffortSelection,
   getDefaultModel,
   getModelSelectOptions,
   resolveModelSelection,
@@ -68,5 +69,114 @@ describe("model catalog presentation", () => {
       },
       { value: "gpt-visible", label: "Visible Model" },
     ]);
+  });
+
+  test("treats an ID-only model as selectable with the provider default", () => {
+    const catalog: ModelCatalogState = {
+      status: "ready",
+      models: [
+        {
+          id: "native-id-only",
+          model: "native-id-only",
+          displayName: "native-id-only",
+          description: "",
+          hidden: false,
+          isDefault: true,
+          defaultReasoningEffort: "",
+          supportedReasoningEfforts: [],
+        },
+      ],
+      nativeSettings: { overrides: {} },
+    };
+
+    expect(
+      resolveEffortSelection(catalog, "native-id-only", undefined),
+    ).toEqual({
+      value: "",
+      label: "Provider default",
+      description: "The provider chooses the reasoning effort.",
+      available: true,
+    });
+  });
+
+  test("keeps the App Server no-effort behavior when native settings are absent", () => {
+    const catalog: ModelCatalogState = {
+      status: "ready",
+      models: [
+        {
+          id: "server-model",
+          model: "server-model",
+          displayName: "server-model",
+          description: "",
+          hidden: false,
+          isDefault: true,
+          defaultReasoningEffort: "",
+          supportedReasoningEfforts: [],
+        },
+      ],
+    };
+
+    expect(resolveEffortSelection(catalog, "server-model", undefined)).toEqual({
+      value: "",
+      label: "No effort",
+      description: "The selected model has no available effort option.",
+      available: false,
+    });
+  });
+
+  test("can keep a native caller on the existing no-effort path", () => {
+    const catalog: ModelCatalogState = {
+      status: "ready",
+      models: [
+        {
+          id: "native-id-only",
+          model: "native-id-only",
+          displayName: "native-id-only",
+          description: "",
+          hidden: false,
+          isDefault: true,
+          defaultReasoningEffort: "",
+          supportedReasoningEfforts: [],
+        },
+      ],
+      nativeSettings: { overrides: {} },
+    };
+
+    expect(
+      resolveEffortSelection(catalog, "native-id-only", undefined, false),
+    ).toEqual({
+      value: "",
+      label: "No effort",
+      description: "The selected model has no available effort option.",
+      available: false,
+    });
+  });
+
+  test("can keep a native caller on the existing no-effort path", () => {
+    const catalog: ModelCatalogState = {
+      status: "ready",
+      models: [
+        {
+          id: "native-id-only",
+          model: "native-id-only",
+          displayName: "native-id-only",
+          description: "",
+          hidden: false,
+          isDefault: true,
+          defaultReasoningEffort: "",
+          supportedReasoningEfforts: [],
+        },
+      ],
+      nativeSettings: { overrides: {} },
+    };
+
+    expect(
+      resolveEffortSelection(catalog, "native-id-only", undefined, false),
+    ).toEqual({
+      value: "",
+      label: "No effort",
+      description: "The selected model has no available effort option.",
+      available: false,
+    });
   });
 });

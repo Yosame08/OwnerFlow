@@ -108,6 +108,8 @@ export interface ModelCatalogModel {
   isDefault: boolean;
   defaultReasoningEffort: string;
   supportedReasoningEfforts: ModelReasoningEffort[];
+  contextWindowTokens?: number;
+  outputReserveTokens?: number;
 }
 
 export interface ModelReasoningEffort {
@@ -120,6 +122,17 @@ export interface ModelCatalogState {
   models: ModelCatalogModel[];
   nextCursor?: string | null;
   error?: string;
+  nativeSettings?: {
+    overrides: Record<string, NativeModelOverride>;
+    discoveryError?: string;
+  };
+}
+
+export interface NativeModelOverride {
+  contextWindowTokens?: number;
+  outputReserveTokens?: number;
+  supportedReasoningEfforts?: string[];
+  defaultReasoningEffort?: string;
 }
 
 export type SystemSettingsSectionStatus =
@@ -260,6 +273,8 @@ export interface WorkerPreset {
   createdAt: string;
   updatedAt: string;
 }
+
+export const PROVIDER_DEFAULT_EFFORT = "provider-default";
 
 export interface WorkerPresetSummary {
   name: string;

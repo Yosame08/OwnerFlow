@@ -275,9 +275,17 @@ export function OwnerSettingsPanel({
               disabled={!canChangeModel}
               onChange={(event) => {
                 if (event.target.value === ownerModelSelection.value) return;
+                const nextModel = event.target.value;
+                const nextModelEntry = modelCatalog?.models.find(
+                  (entry) => entry.model === nextModel,
+                );
+                const usesProviderDefault =
+                  modelCatalog?.nativeSettings &&
+                  nextModelEntry?.supportedReasoningEfforts.length === 0 &&
+                  !nextModelEntry.defaultReasoningEffort;
                 void onChangeOwnerModel(
-                  event.target.value,
-                  ownerEffortSelection.value,
+                  nextModel,
+                  usesProviderDefault ? "" : ownerEffortSelection.value,
                 );
               }}
             >
@@ -338,6 +346,10 @@ export function OwnerSettingsPanel({
                 </option>
               ))}
             </select>
+          ) : ownerEffortSelection.available ? (
+            <span className="owner-settings-panel__model-message">
+              {ownerEffortSelection.label}
+            </span>
           ) : null}
         </label>
       </section>

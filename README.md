@@ -41,30 +41,20 @@ chmod 600 "$HOME/.config/ownerflow/native.env"
 
 **2. 用编辑器填写 `~/.config/ownerflow/native.env` / Edit the file**
 
-将下方内容写入文件，替换密钥和模型 ID。使用兼容服务时，先把地址改成该服务的 Responses API 基础地址。请勿将密钥提交到 Git。
+将下方内容写入文件，替换密钥。如果你使用兼容服务，请将地址改成签发密钥的服务商提供的 API 基础地址。请勿将密钥提交到 Git。
 
-Replace the key, model ID and example capabilities with your provider's values. Set the base URL for the provider that issued the key. Keep the key out of Git.
+Replace the example key. If you use a compatible provider, set its API base URL before starting OwnerFlow. Keep the key out of Git.
 
 ```sh
 export OPENAI_API_KEY='your-api-key'
 export OPENAI_BASE_URL='https://api.openai.com/v1'
-export OWNERFLOW_MODEL_CAPABILITIES='{
-  "your-model-id": {
-    "contextWindowTokens": 128000,
-    "outputReserveTokens": 8192,
-    "supportedReasoningEfforts": ["low", "high"],
-    "defaultReasoningEffort": "low"
-  }
-}'
 ```
 
 | 环境变量 / Variable | 说明 / Meaning |
 | --- | --- |
 | `OPENAI_API_KEY` | 必填，所用服务的 API 密钥。Required provider API key. |
 | `OPENAI_BASE_URL` | 可选，默认值如上。适配器会在地址末尾补上缺少的 `/responses`。Optional. The adapter appends `/responses` if needed. |
-| `OWNERFLOW_MODEL_CAPABILITIES` | 必填，值为 JSON 文本。键是服务实际接受的模型 ID。Required JSON object keyed by exact model ID. |
-
-示例数值仅供参考。`contextWindowTokens` 是模型上下文容量，`outputReserveTokens` 是为输出预留的 token 数，须小于容量。`defaultReasoningEffort` 必须是 `supportedReasoningEfforts` 中的一项。
+| `OWNERFLOW_MODEL_CAPABILITIES` | 可选。已有的按模型 ID 配置的 JSON 仍可使用。Optional. Existing JSON configurations keyed by model ID still work. |
 
 **3. 在仓库根目录加载配置并启动 / Load and start from the repository root**
 
@@ -79,6 +69,18 @@ Run the command again in each new shell or after changing the file. Stop the pre
 **首次体验独立模式请新建 Owner。** 历史会话保留原运行方式。独立模式下，App Server 会话及其队列保持暂停。新 Worker 跟随父 Owner 的运行方式，并拥有独立会话。
 
 Create a new Owner to try standalone mode. Existing sessions keep their original runtime. App Server threads and their queues stay inactive in standalone mode. Each new Worker uses its parent's runtime with its own session.
+
+### 独立模式的模型列表 / Standalone models
+
+启动时，OwnerFlow 会通过 `GET /models` 获取模型列表，无需手写模型配置。新建 Owner 或配置 Worker 预设时，请选择服务商支持 Responses API 的模型。服务商只返回模型 ID 时，推理强度显示为 **Provider default**，自动压缩使用会话阈值（默认 272,000 tokens）。
+
+在 **System Settings → Native Models** 中点击 **Refresh native models** 可重新获取列表。如果服务商不提供列表，在 **Model ID** 输入完整 ID，其他项留空，点击 **Save model settings** 即可添加。若模型窗口较小，请一并填写上下文容量和输出预留，以便提前触发压缩。也可以配置支持的推理强度和默认值。
+
+手动设置保存在 OwnerFlow 数据目录的 `native-models.json`，优先于同一模型的环境变量配置。**Clear saved override** 会清除本地设置，保留环境变量或服务商列表中的同名模型。已有独立模式 Owner 保持当前模型。要使用其他模型，请新建 Owner。
+
+At startup, OwnerFlow fetches the model list with `GET /models`. Choose a model that supports the Responses API. When only the ID is available, reasoning uses **Provider default** and compaction uses the session threshold (272,000 tokens by default).
+
+Open **System Settings → Native Models** to refresh the list or add a model by entering its exact ID and clicking **Save model settings**. For a smaller context window, set both the capacity and output reserve so compaction can start earlier. You can also set supported reasoning efforts and a default. Saved settings in `native-models.json` take precedence over the environment. **Clear saved override** restores any settings from the environment or the provider's listing. Existing standalone Owners keep their model. Create a new Owner to use a different model.
 
 ### Sending a follow-up during a Protocol turn
 

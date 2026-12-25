@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PersistedProjectV1, PersistedStateV1 } from "@ownerflow/shared";
 import { afterEach, expect, test, vi } from "vitest";
+import { withEmptyModelList } from "./settings/nativeDiscovery.fixture";
 
 const gitAccess = vi.hoisted(() => ({
   listBranches: vi.fn(async () => ["main"]),
@@ -57,6 +58,7 @@ test("native branches and worktrees reject untrusted history before Git, then al
   };
   const coordinator = new Coordinator({
     runtimeKind: "protocol",
+    protocolFetch: withEmptyModelList(),
     protocolEnv: {
       OPENAI_API_KEY: "synthetic-project-access-key",
       OWNERFLOW_MODEL_CAPABILITIES: JSON.stringify({
@@ -101,6 +103,7 @@ test("native branches and worktrees reject untrusted history before Git, then al
   const authorizedRecord = project(trustedRoot);
   const authorizedCoordinator = new Coordinator({
     runtimeKind: "protocol",
+    protocolFetch: withEmptyModelList(),
     protocolEnv: {
       OPENAI_API_KEY: "synthetic-project-access-key",
       OWNERFLOW_MODEL_CAPABILITIES: JSON.stringify({

@@ -10,6 +10,7 @@ import type {
   PersistedStateV1,
   Project,
 } from "@ownerflow/shared";
+import { PROVIDER_DEFAULT_EFFORT } from "@ownerflow/shared";
 import { afterEach, expect, test, vi } from "vitest";
 import {
   appendProtocolContextEntries,
@@ -184,6 +185,42 @@ function setupCoordinator(
   };
   return { coordinator, internals, agent, ref };
 }
+
+test.each([
+  ["empty string", ""],
+  ["provider-default sentinel", PROVIDER_DEFAULT_EFFORT],
+] as const)(
+  "persisted %s is never sent as a Protocol effort",
+  async (_label, persistedEffort) => {
+    dataRoot = await mkdtemp(
+      join(tmpdir(), "ownerflow-provider-default-effort-"),
+    );
+    vi.stubEnv("OWNERFLOW_DATA_DIR", dataRoot);
+    const fetch = vi.fn<ProtocolFetch>().mockResolvedValue(
+      sse([
+        responseFrame("response.completed", {
+          response: {
+            id: "provider-default-sentinel-response",
+            status: "completed",
+          },
+        }),
+      ]),
+    );
+    const setup = setupCoordinator(fetch);
+    setup.agent.effort = persistedEffort;
+    setup.internals.persistedState.projects[0]!.owners[0]!.effort =
+      persistedEffort;
+
+    await setup.internals.runProtocolAgentTurn({
+      projectId: "project-a",
+      agent: setup.agent,
+      body: "Use provider default without a reasoning effort field",
+      clientUserMessageId: "provider-default-sentinel-input",
+      dispatchMode: "queue",
+    });
+    expect(requestBodies(fetch)[0]).not.toHaveProperty("reasoning");
+  },
+);
 
 async function queuedInput(
   input: ReturnType<typeof setupCoordinator>,
@@ -1005,12 +1042,18 @@ test("Protocol Owner and Worker apply independent soft limits for the same model
   expect(workerHistory.checkpoint.usageBaseline?.model).toBe("gpt-test");
 });
 
-test("missing selected model capability rejects a Protocol request before fetch", async () => {
+test("missing selected model capability uses the soft budget and still sends", async () => {
   dataRoot = await mkdtemp(
     join(tmpdir(), "ownerflow-protocol-missing-capability-"),
   );
   vi.stubEnv("OWNERFLOW_DATA_DIR", dataRoot);
-  const fetch = vi.fn<ProtocolFetch>();
+  const fetch = vi.fn<ProtocolFetch>().mockResolvedValue(
+    sse([
+      responseFrame("response.completed", {
+        response: { id: "soft-budget-response", status: "completed" },
+      }),
+    ]),
+  );
   const setup = setupCoordinator(fetch, async () => undefined, {
     OPENAI_API_KEY: "test-provider-key",
     OWNERFLOW_MODEL_CAPABILITIES: JSON.stringify({
@@ -1025,18 +1068,15 @@ test("missing selected model capability rejects a Protocol request before fetch"
     setup.internals.runProtocolAgentTurn({
       projectId: "project-a",
       agent: setup.agent,
-      body: "must not fetch",
+      body: "use the default soft context budget",
       clientUserMessageId: "missing-capability-input",
       dispatchMode: "queue",
     }),
-  ).rejects.toThrow(
-    "OWNERFLOW_MODEL_CAPABILITIES has no entry for selected model gpt-test",
-  );
-  expect(fetch).not.toHaveBeenCalled();
+  ).resolves.toMatchObject({ turnId: expect.any(String) });
+  expect(fetch).toHaveBeenCalledTimes(1);
 });
 
 test.each([
-  [undefined, "OWNERFLOW_MODEL_CAPABILITIES is required"],
   ["not-json", "OWNERFLOW_MODEL_CAPABILITIES is invalid JSON"],
   [
     JSON.stringify({ "gpt-test": { contextWindowTokens: 128_000 } }),
@@ -1058,9 +1098,7 @@ test.each([
     const fetch = vi.fn<ProtocolFetch>();
     const setup = setupCoordinator(fetch, async () => undefined, {
       OPENAI_API_KEY: "test-provider-key",
-      ...(capabilities === undefined
-        ? {}
-        : { OWNERFLOW_MODEL_CAPABILITIES: capabilities }),
+      OWNERFLOW_MODEL_CAPABILITIES: capabilities,
     });
 
     await expect(

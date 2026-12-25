@@ -83,6 +83,8 @@ import type {
   WorkerApprovalRenderDiagnostic,
   UpdateOwnerModelRequest,
   UpdateOwnerModelResponse,
+  UpdateNativeModelRequest,
+  NativeModelOverride,
   WorkerPresetCatalogEnvelope,
   WorkerPresetCreateRequest,
   WorkerPresetDraftConfirmRequest,
@@ -114,6 +116,7 @@ import {
   ContextTargetNotFoundError,
   Coordinator,
   McpUnauthorizedError,
+  NativeModelSettingsUnavailableError,
   ProjectResourceProjectNotFoundError,
   type CoordinatorOptions,
 } from "./coordinator";
@@ -137,6 +140,7 @@ import {
   WorkerPresetNotFoundError,
   WorkerPresetValidationError,
 } from "./worker/presetCatalog";
+import { NativeModelCatalogValidationError } from "./settings/nativeModelCatalog";
 import { TerminalSessionNotFoundError } from "./terminal/sessionManager";
 
 export interface CoordinatorServerOptions extends CoordinatorOptions {
@@ -890,6 +894,36 @@ function parseWorkerPresetFields(value: unknown): WorkerPresetFields {
     ...(modelAutoCompactTokenLimit === undefined
       ? {}
       : { modelAutoCompactTokenLimit }),
+  };
+}
+
+function parseUpdateNativeModelRequest(
+  value: unknown,
+): UpdateNativeModelRequest {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  const request = value as Record<string, unknown>;
+  if (
+    Object.keys(request).some((key) => key !== "model" && key !== "settings")
+  ) {
+    throw new RequestValidationError("Only model and settings can be updated");
+  }
+  if (typeof request.model !== "string" || !request.model.trim()) {
+    throw new RequestValidationError("model must be a non-empty string");
+  }
+  if (
+    !Object.hasOwn(request, "settings") ||
+    (request.settings !== null &&
+      (typeof request.settings !== "object" ||
+        request.settings === null ||
+        Array.isArray(request.settings)))
+  ) {
+    throw new RequestValidationError("settings must be an object or null");
+  }
+  return {
+    model: request.model,
+    settings: request.settings as NativeModelOverride | null,
   };
 }
 
@@ -1999,6 +2033,31 @@ export async function createCoordinatorServer(
 
       if (
         request.method === "PUT" &&
+        url.pathname === "/api/settings/native-models"
+      ) {
+        parseNoQuery(url);
+        await runtime.start();
+        const result = await runtime.updateNativeModelSettings(
+          parseUpdateNativeModelRequest(await readJsonBody(request)),
+        );
+        jsonResponse(response, 200, result);
+        return;
+      }
+
+      if (
+        request.method === "POST" &&
+        url.pathname === "/api/settings/native-models/refresh"
+      ) {
+        parseNoQuery(url);
+        parseEmptyObjectRequest(await readJsonBody(request));
+        await runtime.start();
+        const result = await runtime.refreshNativeModelCatalog();
+        jsonResponse(response, 200, result);
+        return;
+      }
+
+      if (
+        request.method === "PUT" &&
         url.pathname === "/api/settings/approval-rules"
       ) {
         parseNoQuery(url);
@@ -2923,9 +2982,12 @@ export async function createCoordinatorServer(
       );
       if (
         error instanceof RequestValidationError ||
-        error instanceof ApprovalRulesValidationError
+        error instanceof ApprovalRulesValidationError ||
+        error instanceof NativeModelCatalogValidationError
       ) {
         errorResponse(response, 400, "Invalid request body", message);
+      } else if (error instanceof NativeModelSettingsUnavailableError) {
+        errorResponse(response, 404, "Not found");
       } else if (error instanceof RequestBodyTooLargeError) {
         errorResponse(response, 413, message);
       } else if (error instanceof MessageImageStoreError) {

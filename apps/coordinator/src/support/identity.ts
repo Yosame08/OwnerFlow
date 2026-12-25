@@ -89,7 +89,7 @@ export interface EffectiveWorkerCreateRequest {
   custom?: string;
   name: string;
   model: string;
-  effort: string;
+  effort?: string;
   systemPrompt: string;
   workspaceAccess: WorkerWorkspaceAccess;
   modelContextWindow?: number;

@@ -29,10 +29,10 @@ import {
   activeProtocolContextEntries,
   assertProtocolContextReplayable,
 } from "./contextCheckpoint";
+import { openAIResponsesUrl } from "./openaiEndpoints";
 
 type JsonRecord = Record<string, unknown>;
 
-const DEFAULT_BASE_URL = "https://api.openai.com/v1";
 const OPENAI_PROVIDER = "openai-responses";
 
 export type ProtocolFetch = (
@@ -117,11 +117,6 @@ function randomOpaqueId(prefix: string): string {
     return `${prefix}_${randomUuid.call(globalThis.crypto)}`;
   }
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
-}
-
-function responsesUrl(baseUrl: string | undefined): string {
-  const base = (baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
-  return base.endsWith("/responses") ? base : `${base}/responses`;
 }
 
 function extensionsOf(
@@ -720,7 +715,7 @@ export class OpenAIResponsesProtocol implements ProtocolV1 {
 
   constructor(options: OpenAIResponsesProtocolOptions) {
     this.apiKey = options.apiKey;
-    this.endpoint = responsesUrl(options.baseUrl);
+    this.endpoint = openAIResponsesUrl(options.baseUrl);
     this.fetcher = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.provider = options.provider ?? OPENAI_PROVIDER;
     this.idFactory = options.idFactory ?? randomOpaqueId;

@@ -237,6 +237,13 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | The legacy artifact migration can scan or clean up paths outside the roots explicitly authorized for standalone mode | Run this migration only on the existing App Server startup path | Older artifacts can remain at legacy paths when a project is opened only in standalone mode | Limit migration to trusted project roots and verify preservation of unmapped artifacts before enabling it on standalone startup |
 | Temporary sessions use App Server threads | Keep temporary sessions and queued messages inactive during standalone startup | A user must start the default mode to continue those conversations | Verify temporary session creation, resumption and queued delivery against a dedicated Protocol implementation before enabling them in standalone mode |
 
+## Standalone model discovery
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| A compatible provider may list only model IDs | Let users select IDs and apply the session compaction threshold until a model budget is configured | A model with a smaller window may reject a request before compaction starts | Verify the provider's window and output reserve and set both under Native Models |
+| Model listings can include models for APIs other than Responses | Show the IDs returned by the provider and verify discovery and first messages with simulated responses | A listed model may reject Responses requests or the provider may use a different listing format | Verify discovery and first messages against a supported live provider and use documented capability metadata when available |
+
 ## Protocol Steer verification
 
 | Cause | Compromise | Risk | Optimization guide |

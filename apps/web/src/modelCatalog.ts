@@ -70,6 +70,7 @@ export function resolveEffortSelection(
   catalog: ModelCatalogState | undefined,
   model: string | undefined,
   effort: string | undefined,
+  allowNativeProviderDefault = true,
 ): ResolvedEffortSelection {
   const modelEntry = findModelByValue(catalog, model);
   if (!modelEntry) {
@@ -99,6 +100,20 @@ export function resolveEffortSelection(
       label: effort + " (Unavailable)",
       description: "The saved reasoning effort is unavailable for this model.",
       available: false,
+    };
+  }
+
+  if (
+    allowNativeProviderDefault &&
+    catalog?.nativeSettings &&
+    modelEntry.supportedReasoningEfforts.length === 0 &&
+    !modelEntry.defaultReasoningEffort
+  ) {
+    return {
+      value: "",
+      label: "Provider default",
+      description: "The provider chooses the reasoning effort.",
+      available: true,
     };
   }
 

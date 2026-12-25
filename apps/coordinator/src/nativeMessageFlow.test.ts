@@ -18,6 +18,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { Coordinator, type AppServerTransport } from "./coordinator";
 import type { ProjectTrustStore } from "./project/lifecycle";
 import { temporarySessionScratchPath } from "./support/paths";
+import { withEmptyModelList } from "./settings/nativeDiscovery.fixture";
 
 const PROJECT_ID = "project-mixed-runtime";
 const READY_PROTOCOL_OWNER_ID = "owner-protocol-ready";
@@ -362,7 +363,7 @@ test("mixed native and App Server restarts preserve queue identity and only disp
       OWNERFLOW_MODEL_CAPABILITIES: modelCapabilities,
     },
     createProtocol: (options) => createOpenAIResponsesProtocol(options),
-    protocolFetch: nativeFetch,
+    protocolFetch: withEmptyModelList(nativeFetch),
     createAppServer: createAppServerInNative,
     nativeTrustStore: syntheticTrustStore(repoRoot),
     persistedStateReader: async () => structuredClone(initialState),

@@ -94,17 +94,20 @@ test("Protocol model capabilities are resolved only for the exact selected model
     contextWindowTokens: 64_000,
     outputReserveTokens: 4_000,
   });
-  expect(() => runtime.resolveModelCapabilities("other-model")).toThrow(
-    "OWNERFLOW_MODEL_CAPABILITIES has no entry for selected model other-model",
-  );
+  expect(runtime.resolveModelCapabilities("other-model")).toBeUndefined();
 
-  for (const envValue of [undefined, "not-json", "[]"]) {
+  const missingTable = new CoordinatorProtocolRuntime({
+    env: { OPENAI_API_KEY: "test-key" },
+  });
+  expect(
+    missingTable.resolveModelCapabilities("fixture-model"),
+  ).toBeUndefined();
+
+  for (const envValue of ["not-json", "[]"]) {
     const missing = new CoordinatorProtocolRuntime({
       env: {
         OPENAI_API_KEY: "test-key",
-        ...(envValue === undefined
-          ? {}
-          : { OWNERFLOW_MODEL_CAPABILITIES: envValue }),
+        OWNERFLOW_MODEL_CAPABILITIES: envValue,
       },
     });
     expect(() => missing.resolveModelCapabilities("fixture-model")).toThrow(
@@ -126,6 +129,36 @@ test("Protocol model capabilities are resolved only for the exact selected model
   expect(() => invalidBudget.resolveModelCapabilities("fixture-model")).toThrow(
     "contextWindowTokens must exceed outputReserveTokens",
   );
+});
+
+test("native model discovery passes an abort signal and times out the request", async () => {
+  vi.useFakeTimers();
+  let requestSignal: AbortSignal | undefined;
+  const fetch = vi.fn<ProtocolFetch>(
+    async (_input, init) =>
+      await new Promise<Response>((_resolve, reject) => {
+        requestSignal = init?.signal as AbortSignal;
+        requestSignal.addEventListener("abort", () =>
+          reject(new Error("aborted")),
+        );
+      }),
+  );
+  const runtime = new CoordinatorProtocolRuntime({
+    env: { OPENAI_API_KEY: "test-key" },
+    fetch,
+  });
+  try {
+    const pending = runtime.listModels();
+    const timeoutAssertion = expect(pending).rejects.toThrow(
+      "Model list request timed out",
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    await timeoutAssertion;
+    expect(requestSignal?.aborted).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("Protocol runtime sends tool output only after exact token-key redaction", async () => {

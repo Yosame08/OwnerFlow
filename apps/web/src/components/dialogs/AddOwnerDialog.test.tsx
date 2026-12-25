@@ -99,6 +99,45 @@ test("Owner creation sends only an explicitly entered auto-compact limit", async
   );
 });
 
+test("creates an ID-only model Owner without sending an empty reasoning effort", async () => {
+  const user = userEvent.setup();
+  const onAddOwner = vi.fn().mockResolvedValue(undefined);
+  const idOnlyCatalog: ModelCatalogState = {
+    status: "ready",
+    models: [
+      {
+        id: "native-id-only",
+        model: "native-id-only",
+        displayName: "native-id-only",
+        description: "",
+        hidden: false,
+        isDefault: true,
+        defaultReasoningEffort: "",
+        supportedReasoningEfforts: [],
+      },
+    ],
+    nativeSettings: { overrides: {} },
+  };
+  render(
+    <AddOwnerDialog
+      open
+      liveMode
+      project={project}
+      modelCatalog={idOnlyCatalog}
+      onClose={() => undefined}
+      onAddOwner={onAddOwner}
+    />,
+  );
+
+  expect(await screen.findByText("Provider default")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Add Owner" }));
+
+  expect(onAddOwner).toHaveBeenCalledWith(
+    expect.objectContaining({ model: "native-id-only" }),
+  );
+  expect(onAddOwner.mock.calls[0]?.[0]).not.toHaveProperty("effort");
+});
+
 test("Owner creation rejects an auto-compact limit above the shared upper boundary", async () => {
   const user = userEvent.setup();
   const onAddOwner = vi.fn().mockResolvedValue(undefined);

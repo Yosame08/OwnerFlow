@@ -71,6 +71,8 @@ import {
   fetchOwnerDeletionWorktreeStatus,
   repairCoordinatorRecovery,
   fetchCoordinatorSettings,
+  refreshNativeModelCatalog,
+  updateNativeModel,
   updateAutomaticCommandApproval,
   fetchProjectResourceContent,
   fetchProjectTextReferenceContent,
@@ -125,6 +127,7 @@ import {
   type GlobalApprovalRule,
   type MemoryDocument,
   type ModelCatalogState,
+  type UpdateNativeModelRequest,
   type Message,
   type Conversation,
   isPinnedTimelineItem,
@@ -1501,6 +1504,7 @@ function App({ demoMode = false }: AppProps) {
   const stateRefreshRequestId = useRef(0);
   const localSendOverlays = useRef(new Map<string, LocalSendOverlay>());
   const systemSettingsRequestId = useRef(0);
+  const nativeModelCatalogMutationRevision = useRef(0);
   const workerPresetCatalogRequestId = useRef(0);
   const memoryRevisionByProjectId = useRef<Record<string, number>>({});
   const pendingSendPromises = useRef(
@@ -3302,6 +3306,8 @@ function App({ demoMode = false }: AppProps) {
   const refreshSystemSettings = useCallback(
     async (preserveApprovalRuleDrafts = false) => {
       const requestId = ++systemSettingsRequestId.current;
+      const nativeModelRevisionAtRequest =
+        nativeModelCatalogMutationRevision.current;
       setSystemSettingsState((current) => ({
         ...current,
         status: current.snapshot
@@ -3318,19 +3324,27 @@ function App({ demoMode = false }: AppProps) {
           return;
         }
 
-        setSystemSettingsState((current) => ({
-          status: "ready",
-          snapshot:
+        setSystemSettingsState((current) => {
+          const nextSnapshot =
             preserveApprovalRuleDrafts && current.snapshot
               ? {
                   ...current.snapshot,
                   automaticCommandApproval:
                     envelope.settings.automaticCommandApproval,
                 }
-              : envelope.settings,
-          error: null,
-          lastRefreshedAt: new Date().toISOString(),
-        }));
+              : envelope.settings;
+          return {
+            status: "ready",
+            snapshot:
+              current.snapshot &&
+              nativeModelCatalogMutationRevision.current !==
+                nativeModelRevisionAtRequest
+                ? { ...nextSnapshot, models: current.snapshot.models }
+                : nextSnapshot,
+            error: null,
+            lastRefreshedAt: new Date().toISOString(),
+          };
+        });
       } catch (error) {
         if (requestId !== systemSettingsRequestId.current) {
           return;
@@ -3349,6 +3363,45 @@ function App({ demoMode = false }: AppProps) {
       }
     },
     [],
+  );
+
+  const applyNativeModelCatalog = useCallback(
+    (modelCatalog: ModelCatalogState) => {
+      setSystemSettingsState((current) =>
+        current.snapshot
+          ? {
+              ...current,
+              snapshot: { ...current.snapshot, models: modelCatalog },
+            }
+          : current,
+      );
+      setCoordinatorState((current) =>
+        current
+          ? {
+              ...current,
+              runtime: { ...current.runtime, modelCatalog },
+            }
+          : current,
+      );
+    },
+    [],
+  );
+
+  const handleRefreshNativeModels = useCallback(async () => {
+    const modelCatalog = await refreshNativeModelCatalog();
+    nativeModelCatalogMutationRevision.current += 1;
+    applyNativeModelCatalog(modelCatalog);
+    return modelCatalog;
+  }, [applyNativeModelCatalog]);
+
+  const handleSaveNativeModel = useCallback(
+    async (request: UpdateNativeModelRequest) => {
+      const modelCatalog = await updateNativeModel(request);
+      nativeModelCatalogMutationRevision.current += 1;
+      applyNativeModelCatalog(modelCatalog);
+      return modelCatalog;
+    },
+    [applyNativeModelCatalog],
   );
 
   useEffect(() => {
@@ -4264,16 +4317,12 @@ function App({ demoMode = false }: AppProps) {
     if (!values.model) {
       throw new Error("Model selection is required");
     }
-    if (!values.effort) {
-      throw new Error("Reasoning effort selection is required");
-    }
-
+    const { effort, ...ownerValues } = values;
     const model = values.model;
-    const effort = values.effort;
     const result = await createOwner(activeProject.id, {
-      ...values,
+      ...ownerValues,
       model,
-      effort,
+      ...(effort ? { effort } : {}),
     });
     setCoordinatorState((current) =>
       current
@@ -4879,7 +4928,7 @@ function App({ demoMode = false }: AppProps) {
   const handleUpdateOwnerModel = async (
     ownerId: string,
     model: string,
-    effort: string,
+    effort?: string,
   ) => {
     if (ownerModelPendingByOwnerId[ownerId]) {
       return;
@@ -4893,7 +4942,7 @@ function App({ demoMode = false }: AppProps) {
       await updateOwnerModel(ownerId, {
         clientSetOwnerModelId: createClientId("owner-model"),
         model,
-        effort,
+        ...(effort ? { effort } : {}),
       });
       await refreshCoordinatorState();
     } catch (error) {
@@ -5446,6 +5495,8 @@ function App({ demoMode = false }: AppProps) {
               void refreshPromptCatalog();
               void refreshWorkerPresetCatalog();
             }}
+            onRefreshNativeModels={handleRefreshNativeModels}
+            onSaveNativeModel={handleSaveNativeModel}
             promptCatalogState={promptCatalogState}
             onSavePrompt={handleSavePrompt}
             workerPresetCatalogState={workerPresetCatalogState}

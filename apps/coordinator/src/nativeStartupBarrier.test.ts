@@ -20,6 +20,7 @@ vi.mock("./git/repository", async (importOriginal) => {
 });
 
 import { createCoordinatorServer } from "./server";
+import { withEmptyModelList } from "./settings/nativeDiscovery.fixture";
 import type { ProjectTrustStore } from "./project/lifecycle";
 
 let dataRoot = "";
@@ -162,6 +163,7 @@ test("inspect/import routes wait for persisted history before responding or auth
     host: "127.0.0.1",
     port: 0,
     runtimeKind: "protocol",
+    protocolFetch: withEmptyModelList(),
     protocolEnv: {
       OPENAI_API_KEY: "synthetic-start-barrier-key",
       OWNERFLOW_MODEL_CAPABILITIES: JSON.stringify({
@@ -402,6 +404,7 @@ test("recovery-failed native startup rejects inspect and import without trust or
     host: "127.0.0.1",
     port: 0,
     runtimeKind: "protocol",
+    protocolFetch: withEmptyModelList(),
     protocolEnv: {
       OPENAI_API_KEY: "synthetic-recovery-key",
       OWNERFLOW_MODEL_CAPABILITIES: JSON.stringify({

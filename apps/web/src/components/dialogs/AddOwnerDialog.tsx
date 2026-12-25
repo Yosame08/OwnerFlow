@@ -259,7 +259,12 @@ export function AddOwnerDialog({
         onAddOwner({
           clientCreateOwnerId: attemptId || createClientId("owner-create"),
           ...(liveMode
-            ? { model: selectedModel, effort: selectedEffortSelection.value }
+            ? {
+                model: selectedModel,
+                ...(selectedEffortSelection.value
+                  ? { effort: selectedEffortSelection.value }
+                  : {}),
+              }
             : {}),
           ...(liveMode && compactLimit !== undefined
             ? { modelAutoCompactTokenLimit: compactLimit }
@@ -333,33 +338,39 @@ export function AddOwnerDialog({
           <label className="dialog__field" htmlFor={effortId}>
             <span>Reasoning effort</span>
             {liveModelStatus === "ready" ? (
-              <>
-                <select
-                  id={effortId}
-                  className="text-field"
-                  value={selectedEffortSelection.value}
-                  onChange={(event) => {
-                    setSelectedEffort(event.target.value);
-                    setAttemptId(createClientId("owner-create"));
-                  }}
-                  disabled={submitting || effortOptions.length === 0}
-                >
-                  {effortOptions.map((option) => (
-                    <option
-                      key={option.value}
-                      value={option.value}
-                      disabled={option.disabled}
-                    >
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-                {selectedEffortSelection.description ? (
-                  <small className="dialog__hint">
-                    {selectedEffortSelection.description}
-                  </small>
-                ) : null}
-              </>
+              selectedEffortSelection.label === "Provider default" ? (
+                <small id={effortId} className="dialog__hint">
+                  Provider default
+                </small>
+              ) : (
+                <>
+                  <select
+                    id={effortId}
+                    className="text-field"
+                    value={selectedEffortSelection.value}
+                    onChange={(event) => {
+                      setSelectedEffort(event.target.value);
+                      setAttemptId(createClientId("owner-create"));
+                    }}
+                    disabled={submitting || effortOptions.length === 0}
+                  >
+                    {effortOptions.map((option) => (
+                      <option
+                        key={option.value}
+                        value={option.value}
+                        disabled={option.disabled}
+                      >
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                  {selectedEffortSelection.description ? (
+                    <small className="dialog__hint">
+                      {selectedEffortSelection.description}
+                    </small>
+                  ) : null}
+                </>
+              )
             ) : (
               <small className="dialog__hint">Select a model first.</small>
             )}

@@ -1,7 +1,8 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { PROVIDER_DEFAULT_EFFORT } from "@ownerflow/shared";
 import { expect, test, vi } from "vitest";
-import type { WorkerPresetCatalogSnapshot } from "../domain";
+import type { ModelCatalogState, WorkerPresetCatalogSnapshot } from "../domain";
 import { WorkerPresetsSection } from "./WorkerPresetsSection";
 
 const snapshot: WorkerPresetCatalogSnapshot = {
@@ -153,6 +154,67 @@ test("creates presets and restores a deleted seed", async () => {
     within(dialog).getByRole("button", { name: "Restore preset" }),
   );
   expect(onReset).toHaveBeenCalledWith("review-worker", {});
+});
+
+test("selecting an ID-only model uses Provider default in the preset", async () => {
+  const user = userEvent.setup();
+  const onCreate = vi.fn(async () => {});
+  const models: ModelCatalogState = {
+    status: "ready",
+    models: [
+      {
+        id: "native-id-only",
+        model: "native-id-only",
+        displayName: "native-id-only",
+        description: "",
+        hidden: false,
+        isDefault: true,
+        defaultReasoningEffort: "",
+        supportedReasoningEfforts: [],
+      },
+    ],
+    nativeSettings: { overrides: {} },
+  };
+  render(
+    <WorkerPresetsSection
+      status="ready"
+      snapshot={snapshot}
+      error={null}
+      models={models}
+      onCreate={onCreate}
+      onConfirmDraft={vi.fn(async () => {})}
+      onUpdate={vi.fn(async () => {})}
+      onDelete={vi.fn(async () => {})}
+      onReset={vi.fn(async () => {})}
+    />,
+  );
+
+  const section = screen.getByRole("region", { name: "Worker Presets" });
+  await user.click(
+    within(section).getByRole("heading", { name: "Worker Presets" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Add Worker preset" }));
+  await user.type(screen.getByLabelText("Name"), "Native Worker");
+  await user.type(screen.getByLabelText("Prompt"), "Use this model.");
+  await user.selectOptions(
+    screen.getByRole("combobox", { name: "Model" }),
+    "native-id-only",
+  );
+
+  const effort = screen.getByLabelText("Reasoning effort");
+  expect(effort).toHaveValue(PROVIDER_DEFAULT_EFFORT);
+  expect(effort).toHaveDisplayValue("Provider default");
+  expect(
+    effort.querySelectorAll(`option[value="${PROVIDER_DEFAULT_EFFORT}"]`),
+  ).toHaveLength(1);
+  await user.click(screen.getByRole("button", { name: "Save preset" }));
+
+  expect(onCreate).toHaveBeenCalledWith(
+    expect.objectContaining({
+      model: "native-id-only",
+      effort: PROVIDER_DEFAULT_EFFORT,
+    }),
+  );
 });
 
 test("edits and clears optional context token settings", async () => {

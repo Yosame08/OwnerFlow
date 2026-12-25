@@ -34,6 +34,7 @@ import type {
   UserDispatchMode,
   UserMessageInputKind,
   MessageImageAttachmentReference,
+  NativeModelOverride,
 } from "./domain";
 import type {
   OwnerDeleteWorktreeMode,
@@ -695,6 +696,11 @@ export interface UpdateOwnerModelResponse {
   model: string;
   effort: string;
   error?: string;
+}
+
+export interface UpdateNativeModelRequest {
+  model: string;
+  settings: NativeModelOverride | null;
 }
 
 export interface DeleteOwnerRequest {

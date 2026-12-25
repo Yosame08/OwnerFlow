@@ -1,6 +1,9 @@
 import { Check, Pencil, Plus, RotateCcw, Save, Trash2, X } from "lucide-react";
 import { useState } from "react";
-import { WORKER_PRESET_INHERIT_OWNER } from "@ownerflow/shared";
+import {
+  PROVIDER_DEFAULT_EFFORT,
+  WORKER_PRESET_INHERIT_OWNER,
+} from "@ownerflow/shared";
 import { Badge } from "./Badge";
 import { SettingsCollapsibleSection } from "./SettingsCollapsibleSection";
 import type {
@@ -73,7 +76,9 @@ function fieldsForSave(fields: WorkerPresetFields): WorkerPresetFields {
 }
 
 function choiceLabel(value: string): string {
-  return value === WORKER_PRESET_INHERIT_OWNER ? "Inherit Owner" : value;
+  if (value === WORKER_PRESET_INHERIT_OWNER) return "Inherit Owner";
+  if (value === PROVIDER_DEFAULT_EFFORT) return "Provider default";
+  return value;
 }
 
 function previewPrompt(prompt: string): string {
@@ -207,6 +212,7 @@ export function WorkerPresetsSection({
   };
 
   const modelOptions = models?.status === "ready" ? models.models : [];
+  const nativeMode = Boolean(models?.nativeSettings);
   const visibleModels = modelOptions.filter((model) => !model.hidden);
   const selectedModel = modelOptions.find(
     (model) => model.model === draft.model,
@@ -215,16 +221,31 @@ export function WorkerPresetsSection({
     draft.model === WORKER_PRESET_INHERIT_OWNER
       ? Array.from(
           new Set(
-            modelOptions.flatMap((model) =>
-              model.supportedReasoningEfforts.map(
-                (entry) => entry.reasoningEffort,
+            modelOptions
+              .flatMap((model) =>
+                model.supportedReasoningEfforts.map(
+                  (entry) => entry.reasoningEffort,
+                ),
+              )
+              .concat(
+                nativeMode &&
+                  modelOptions.some(
+                    (model) =>
+                      model.supportedReasoningEfforts.length === 0 &&
+                      !model.defaultReasoningEffort,
+                  )
+                  ? [PROVIDER_DEFAULT_EFFORT]
+                  : [],
               ),
-            ),
           ),
         ).sort()
-      : (selectedModel?.supportedReasoningEfforts.map(
-          (entry) => entry.reasoningEffort,
-        ) ?? []);
+      : selectedModel?.supportedReasoningEfforts.length
+        ? selectedModel.supportedReasoningEfforts.map(
+            (entry) => entry.reasoningEffort,
+          )
+        : nativeMode && selectedModel && !selectedModel.defaultReasoningEffort
+          ? [PROVIDER_DEFAULT_EFFORT]
+          : [];
   const currentModelOptionMissing =
     draft.model !== WORKER_PRESET_INHERIT_OWNER &&
     !visibleModels.some((model) => model.model === draft.model);
@@ -321,7 +342,22 @@ export function WorkerPresetsSection({
             <select
               className="text-field"
               value={draft.model}
-              onChange={(event) => setField("model", event.target.value)}
+              onChange={(event) => {
+                const model = event.target.value;
+                const selected = modelOptions.find(
+                  (entry) => entry.model === model,
+                );
+                setDraft((current) => ({
+                  ...current,
+                  model,
+                  ...(nativeMode &&
+                  selected &&
+                  selected.supportedReasoningEfforts.length === 0 &&
+                  !selected.defaultReasoningEffort
+                    ? { effort: PROVIDER_DEFAULT_EFFORT }
+                    : {}),
+                }));
+              }}
               disabled={saving}
             >
               <option value={WORKER_PRESET_INHERIT_OWNER}>Inherit Owner</option>
@@ -346,11 +382,13 @@ export function WorkerPresetsSection({
               <option value={WORKER_PRESET_INHERIT_OWNER}>Inherit Owner</option>
               {draft.effort !== WORKER_PRESET_INHERIT_OWNER &&
               !effortOptions.includes(draft.effort) ? (
-                <option value={draft.effort}>{draft.effort}</option>
+                <option value={draft.effort}>
+                  {choiceLabel(draft.effort)}
+                </option>
               ) : null}
               {effortOptions.map((effort) => (
                 <option key={effort} value={effort}>
-                  {effort}
+                  {choiceLabel(effort)}
                 </option>
               ))}
             </select>

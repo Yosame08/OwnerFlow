@@ -9,10 +9,12 @@ import {
   settingsStatusLabel,
 } from "./SettingsCollapsibleSection";
 import { WorkerPresetsSection } from "./WorkerPresetsSection";
+import { NativeModelSettingsSection } from "./NativeModelSettingsSection";
 import type { AppearancePreference } from "../appearance";
 import type {
   ModelCatalogModel,
   ModelCatalogState,
+  UpdateNativeModelRequest,
   PromptCatalogEntry,
   PromptCatalogSnapshot,
   SystemSettingsAccountSection,
@@ -48,6 +50,10 @@ interface SystemSettingsPaneProps {
   onBack: () => void;
   onClose: () => void;
   onRefresh: () => void;
+  onRefreshNativeModels: () => Promise<ModelCatalogState>;
+  onSaveNativeModel: (
+    request: UpdateNativeModelRequest,
+  ) => Promise<ModelCatalogState>;
   promptCatalogState: {
     status: FetchStatus;
     snapshot: PromptCatalogSnapshot | null;
@@ -270,7 +276,11 @@ function ModelsSection({ models }: { models: ModelCatalogState | undefined }) {
         catalog.models.length > 0 ? (
           <div className="settings-model-list">
             {catalog.models.map((model) => (
-              <ModelRow key={model.id} model={model} />
+              <ModelRow
+                key={model.id}
+                model={model}
+                nativeMode={Boolean(catalog.nativeSettings)}
+              />
             ))}
           </div>
         ) : (
@@ -281,15 +291,23 @@ function ModelsSection({ models }: { models: ModelCatalogState | undefined }) {
   );
 }
 
-function ModelRow({ model }: { model: ModelCatalogModel }) {
+function ModelRow({
+  model,
+  nativeMode,
+}: {
+  model: ModelCatalogModel;
+  nativeMode: boolean;
+}) {
+  const efforts = model.supportedReasoningEfforts
+    .map((entry) => entry.reasoningEffort)
+    .join(", ");
+  const providerDefault =
+    nativeMode && !model.defaultReasoningEffort && !efforts;
   return (
     <article className="settings-model">
       <strong>{model.displayName}</strong>
       <p className="settings-model__meta">
-        Efforts:{" "}
-        {model.supportedReasoningEfforts
-          .map((entry) => entry.reasoningEffort)
-          .join(", ") || "None"}
+        Efforts: {efforts || (providerDefault ? "Provider default" : "None")}
       </p>
     </article>
   );
@@ -659,6 +677,8 @@ export function SystemSettingsPane({
   onBack,
   onClose,
   onRefresh,
+  onRefreshNativeModels,
+  onSaveNativeModel,
   promptCatalogState,
   onSavePrompt,
   workerPresetCatalogState,
@@ -768,6 +788,13 @@ export function SystemSettingsPane({
             loading={isLoading && !snapshot}
           />
         </SettingsCollapsibleSection>
+        {models?.nativeSettings ? (
+          <NativeModelSettingsSection
+            models={models}
+            onRefresh={onRefreshNativeModels}
+            onSave={onSaveNativeModel}
+          />
+        ) : null}
         <SkillsSection section={skills} loading={isLoading && !snapshot} />
         <McpSection section={mcpServers} loading={isLoading && !snapshot} />
         <WorkerPresetsSection

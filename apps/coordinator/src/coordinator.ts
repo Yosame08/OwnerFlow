@@ -39,6 +39,7 @@ import type {
   Message,
   MessageImageAttachmentReference,
   ModelCatalogState,
+  UpdateNativeModelRequest,
   AutomaticCommandApprovalSettings,
   SystemSettingsSnapshot,
   ProjectMemoryDocumentResponse,
@@ -107,7 +108,11 @@ import type {
   TerminalServerMessage,
   TerminalSessionId,
 } from "@ownerflow/shared";
-import { isProjectDevelopmentStage, workerNameKey } from "@ownerflow/shared";
+import {
+  isProjectDevelopmentStage,
+  PROVIDER_DEFAULT_EFFORT,
+  workerNameKey,
+} from "@ownerflow/shared";
 import { workerNameReference } from "@ownerflow/shared";
 import type {
   ProtocolEventV1,
@@ -128,6 +133,7 @@ import {
   planProtocolCompactionHistory,
   protocolContextCompletedThroughCursor,
   shouldCompactBeforeNextRequest,
+  MAX_PROTOCOL_COMPACTION_TOKEN_LIMIT,
   updateProtocolContextUsageBaseline,
   updateProtocolContextInstructions,
   estimateProtocolTextTokens,
@@ -337,8 +343,17 @@ import {
   type ProjectTrustStore,
 } from "./project/lifecycle";
 import { NativeProjectTrustStore } from "./project/nativeTrust";
-import { buildNativeModelCatalog } from "./settings/nativeModelCatalog";
-import { parseProtocolModelCapabilities } from "./settings/protocolModelCapabilities";
+import {
+  buildNativeModelCatalog,
+  NativeModelCatalogValidationError,
+  resolveNativeModelBudget,
+  validateNativeModelOverride,
+} from "./settings/nativeModelCatalog";
+import { NativeModelSettingsStore } from "./settings/nativeModelSettings";
+import {
+  parseProtocolModelCapabilities,
+  type ProtocolModelCapabilityMap,
+} from "./settings/protocolModelCapabilities";
 import {
   ProjectGitMemoryController,
   type ProjectGitMemoryControllerHost,
@@ -459,6 +474,13 @@ export class ProjectResourceProjectNotFoundError extends Error {
   constructor() {
     super("Project not found");
     this.name = "ProjectResourceProjectNotFoundError";
+  }
+}
+
+export class NativeModelSettingsUnavailableError extends Error {
+  constructor() {
+    super("Native model settings are available only in native runtime mode");
+    this.name = "NativeModelSettingsUnavailableError";
   }
 }
 
@@ -738,6 +760,10 @@ export class Coordinator {
     CoordinatorOptions["createAppServer"]
   >;
   private readonly protocolRuntime: CoordinatorProtocolRuntime;
+  private readonly nativeModelSettingsStore: NativeModelSettingsStore;
+  private nativeDiscoveryPromise?: Promise<void>;
+  private nativeDiscoveredModelIds: string[] = [];
+  private nativeDiscoveryError?: string;
   private readonly now: () => Date;
   private readonly logger: CoordinatorLogger;
   private readonly workerPresetCatalog: WorkerPresetCatalog;
@@ -937,6 +963,7 @@ export class Coordinator {
       factory: options.createProtocol,
       fetch: options.protocolFetch,
     });
+    this.nativeModelSettingsStore = new NativeModelSettingsStore();
     this.settingsService = new SettingsService({
       isAppServerAvailable: () => this.appServer !== null,
       appServerUnavailableMessage: (fallback) =>
@@ -1378,8 +1405,19 @@ export class Coordinator {
     effort: string | undefined,
     existing?: ProtocolTurnInputV1["providerExtensions"],
   ): ProtocolTurnInputV1["providerExtensions"] {
-    if (!effort) return existing;
     const existingReasoning = getRecord(existing?.reasoning) ?? {};
+    const existingEffort = existingReasoning.effort;
+    if (
+      effort === PROVIDER_DEFAULT_EFFORT ||
+      existingEffort === PROVIDER_DEFAULT_EFFORT
+    ) {
+      const { effort: _providerDefault, ...reasoning } = existingReasoning;
+      const next = { ...(existing ?? {}) };
+      if (Object.keys(reasoning).length > 0) next.reasoning = reasoning;
+      else delete next.reasoning;
+      return Object.keys(next).length > 0 ? next : undefined;
+    }
+    if (!effort) return existing;
     return {
       ...(existing ?? {}),
       reasoning: { ...existingReasoning, effort },
@@ -1638,7 +1676,10 @@ export class Coordinator {
   }): Promise<ProtocolSessionRefV1 | undefined> {
     const model = input.agent.model;
     if (!model) throw new Error("Protocol model is not configured");
-    const capabilities = this.protocolRuntime.resolveModelCapabilities(model);
+    const capabilities = this.resolveNativeProtocolModelCapabilities(model) ?? {
+      contextWindowTokens: MAX_PROTOCOL_COMPACTION_TOKEN_LIMIT,
+      outputReserveTokens: 0,
+    };
     const softThresholdTokens = input.agent.modelAutoCompactTokenLimit;
     if (
       softThresholdTokens !== undefined &&
@@ -1764,6 +1805,29 @@ export class Coordinator {
       },
       contextCheckpoint: nextCheckpoint,
     });
+  }
+
+  private resolveNativeProtocolModelCapabilities(
+    model: string,
+  ): { contextWindowTokens: number; outputReserveTokens: number } | undefined {
+    const configuredEnvironmentBudget =
+      this.protocolRuntime.resolveModelCapabilities(model);
+    const catalogModel = this.state.runtime.modelCatalog?.models.find(
+      (entry) => entry.model === model,
+    );
+    const catalogBudget = catalogModel
+      ? resolveNativeModelBudget(catalogModel, model)
+      : undefined;
+    if (catalogBudget) return catalogBudget;
+
+    const overrides = this.nativeModelSettingsStore.snapshot();
+    const override = Object.hasOwn(overrides, model)
+      ? overrides[model]
+      : undefined;
+    const overrideBudget = override
+      ? resolveNativeModelBudget(override, model)
+      : undefined;
+    return overrideBudget ?? configuredEnvironmentBudget;
   }
 
   private protocolCheckpointForReplay(
@@ -4994,6 +5058,8 @@ export class Coordinator {
         const owner = project?.agents.find((agent) => agent.id === ownerId);
         return owner?.kind === "owner" ? owner : undefined;
       },
+      isProtocolOwner: (projectId, ownerId) =>
+        this.protocolRuntimeKind(projectId, ownerId),
       getWorkerPreset: (name) => this.workerPresetCatalog.get(name),
       createPendingWorkerPresetDraft: (input) =>
         this.workerPresetCatalog.createPendingDraft({
@@ -7533,12 +7599,19 @@ export class Coordinator {
       },
       isShuttingDown: () => this.shuttingDown,
       assertAcceptingRequests: () => this.assertRuntimeAcceptingRequests(),
-      resolveTemporaryModelSettings: (model, effort) =>
-        resolveCreateOwnerSettings(
+      resolveTemporaryModelSettings: (model, effort) => {
+        const selected = resolveCreateOwnerSettings(
           this.state.runtime.modelCatalog,
           model,
           effort,
-        ),
+        );
+        if (!selected.effort) {
+          throw new Error(
+            "Reasoning effort is required for the selected model",
+          );
+        }
+        return { model: selected.model, effort: selected.effort };
+      },
       resolveTemporarySessionPrompt: async (input) => {
         const workerProfilePrompt =
           input.presetKind === "worker"
@@ -8323,10 +8396,11 @@ export class Coordinator {
   }
 
   async refreshModelCatalog(): Promise<ModelCatalogState | undefined> {
-    const appServer = this.appServer;
-    if (!appServer && this.runtimeKind !== "protocol") {
-      return undefined;
+    if (this.runtimeKind === "protocol") {
+      return this.state.runtime.modelCatalog ?? this.loadNativeModelCatalog();
     }
+    const appServer = this.appServer;
+    if (!appServer) return undefined;
 
     try {
       const catalog = await this.settingsService.loadModelCatalog();
@@ -8384,6 +8458,50 @@ export class Coordinator {
       }
       return undefined;
     }
+  }
+
+  async refreshNativeModelCatalog(): Promise<ModelCatalogState> {
+    if (this.runtimeKind !== "protocol") {
+      throw new NativeModelSettingsUnavailableError();
+    }
+    this.assertRuntimeAcceptingRequests();
+    await this.discoverNativeModelIds();
+    const catalog = this.loadNativeModelCatalog();
+    this.publishNativeModelCatalog(catalog);
+    return catalog;
+  }
+
+  async updateNativeModelSettings(
+    request: UpdateNativeModelRequest,
+  ): Promise<ModelCatalogState> {
+    if (this.runtimeKind !== "protocol") {
+      throw new NativeModelSettingsUnavailableError();
+    }
+    this.assertRuntimeAcceptingRequests();
+    if (!request.model.trim()) throw new Error("model must be non-empty");
+
+    const nextOverrides = this.nativeModelSettingsStore.snapshot();
+    if (request.settings === null) delete nextOverrides[request.model];
+    else {
+      nextOverrides[request.model] = validateNativeModelOverride(
+        request.model,
+        request.settings,
+      );
+    }
+    const preview = buildNativeModelCatalog(
+      this.readNativeModelCapabilities(),
+      this.nativeDiscoveredModelIds,
+      nextOverrides,
+      this.nativeDiscoveryError ?? this.nativeModelSettingsStore.error(),
+    );
+    if (preview.error?.startsWith("Native model catalog ")) {
+      throw new NativeModelCatalogValidationError(preview.error);
+    }
+
+    await this.nativeModelSettingsStore.update(request.model, request.settings);
+    const catalog = this.loadNativeModelCatalog();
+    this.publishNativeModelCatalog(catalog);
+    return catalog;
   }
 
   async start(): Promise<void> {
@@ -8661,6 +8779,7 @@ export class Coordinator {
       return;
     }
 
+    await this.loadNativeModelSettingsForPersistedState(persistedState);
     if (this.runtimeKind === "protocol") {
       await this.bootNativeRuntime();
       return;
@@ -8781,11 +8900,16 @@ export class Coordinator {
   }
 
   private async bootNativeRuntime(): Promise<void> {
+    await this.discoverNativeModelIds();
     const modelCatalog = this.loadNativeModelCatalog();
     let runtimeConfigurationError: string | undefined;
     if (modelCatalog.status !== "ready") {
       runtimeConfigurationError =
         modelCatalog.error ?? "No native Protocol models are configured";
+    } else if (
+      this.nativeDiscoveryError?.includes("OPENAI_API_KEY is not set")
+    ) {
+      runtimeConfigurationError = this.nativeDiscoveryError;
     }
 
     try {
@@ -8828,17 +8952,102 @@ export class Coordinator {
 
   private loadNativeModelCatalog(): ModelCatalogState {
     try {
-      this.protocolRuntime.assertConfigured();
-      const capabilities = parseProtocolModelCapabilities(
-        this.protocolEnv.OWNERFLOW_MODEL_CAPABILITIES,
+      return buildNativeModelCatalog(
+        this.readNativeModelCapabilities(),
+        this.nativeDiscoveredModelIds,
+        this.nativeModelSettingsStore.snapshot(),
+        this.nativeDiscoveryError ?? this.nativeModelSettingsStore.error(),
       );
-      return buildNativeModelCatalog(capabilities);
     } catch (error) {
       return {
         status: "error",
         models: [],
         error: formatAppServerError(error),
+        nativeSettings: {
+          overrides: this.nativeModelSettingsStore.snapshot(),
+          discoveryError:
+            this.nativeDiscoveryError ??
+            this.nativeModelSettingsStore.error() ??
+            formatAppServerError(error),
+        },
       };
+    }
+  }
+
+  private readNativeModelCapabilities(): ProtocolModelCapabilityMap {
+    const raw = this.protocolEnv.OWNERFLOW_MODEL_CAPABILITIES;
+    return raw?.trim()
+      ? parseProtocolModelCapabilities(raw)
+      : (Object.create(null) as ProtocolModelCapabilityMap);
+  }
+
+  private async loadNativeModelSettingsForPersistedState(
+    persistedState: PersistedStateV1,
+  ): Promise<void> {
+    if (
+      this.runtimeKind === "protocol" ||
+      persistedState.projects.some((project) =>
+        [...(project.owners ?? []), ...(project.workers ?? [])].some(
+          (agent) =>
+            agent.runtimeKind === "protocol" || agent.protocolRef !== undefined,
+        ),
+      )
+    ) {
+      await this.nativeModelSettingsStore.load();
+    }
+  }
+
+  private async discoverNativeModelIds(): Promise<void> {
+    if (this.nativeDiscoveryPromise) return this.nativeDiscoveryPromise;
+    const discovery = (async (): Promise<void> => {
+      this.nativeDiscoveryError = undefined;
+      try {
+        this.readNativeModelCapabilities();
+        this.nativeDiscoveredModelIds = await this.protocolRuntime.listModels();
+      } catch (error) {
+        this.nativeDiscoveryError = formatAppServerError(error);
+      }
+    })();
+    this.nativeDiscoveryPromise = discovery;
+    try {
+      await discovery;
+    } finally {
+      if (this.nativeDiscoveryPromise === discovery) {
+        this.nativeDiscoveryPromise = undefined;
+      }
+    }
+  }
+
+  private publishNativeModelCatalog(catalog: ModelCatalogState): void {
+    this.applyCatalogDefaultEfforts(catalog);
+    const currentRuntime = this.state.runtime;
+    let protocolConfigurationError: string | undefined;
+    try {
+      this.protocolRuntime.assertConfigured();
+    } catch (error) {
+      protocolConfigurationError = formatAppServerError(error);
+    }
+    const canStartProtocol =
+      catalog.status === "ready" && protocolConfigurationError === undefined;
+    const nextRuntime =
+      currentRuntime.status === "recovery-failed"
+        ? { ...currentRuntime, modelCatalog: catalog }
+        : canStartProtocol
+          ? createReadyRuntime("Native Protocol ready", catalog)
+          : createRuntimeError(
+              "Native Protocol configuration is unavailable",
+              protocolConfigurationError ??
+                catalog.error ??
+                "No native Protocol models are configured",
+              catalog,
+            );
+    if (
+      currentRuntime.status !== nextRuntime.status ||
+      currentRuntime.message !== nextRuntime.message ||
+      currentRuntime.detail !== nextRuntime.detail ||
+      !sameModelCatalog(currentRuntime.modelCatalog, catalog)
+    ) {
+      this.setRuntime(nextRuntime);
     }
   }
 
@@ -9670,7 +9879,7 @@ export class Coordinator {
           return agent;
         }
         const model = modelByName.get(agent.model);
-        if (!model) {
+        if (!model?.defaultReasoningEffort) {
           return agent;
         }
         changed = true;

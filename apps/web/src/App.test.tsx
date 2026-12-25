@@ -32,6 +32,7 @@ import type {
   CoordinatorEvent,
   GitCheckoutStatus,
   Message,
+  ModelCatalogState,
   Project,
   PromptCatalogEntry,
   RepositoryInspectionResponse,
@@ -124,6 +125,8 @@ vi.mock("./coordinator", () => ({
   fetchCoordinatorState: vi.fn(),
   fetchConversationTimeline: vi.fn(),
   fetchOwnerDeletionWorktreeStatus: vi.fn(),
+  refreshNativeModelCatalog: vi.fn(),
+  updateNativeModel: vi.fn(),
   fetchOwnerTodos: vi.fn(),
   updateOwnerTodo: vi.fn(),
   fetchOwnerCheckoutChanges: vi.fn(),
@@ -241,6 +244,10 @@ const fetchConversationTimelineMock = vi.mocked(
 const fetchCoordinatorSettingsMock = vi.mocked(
   coordinator.fetchCoordinatorSettings,
 );
+const refreshNativeModelCatalogMock = vi.mocked(
+  coordinator.refreshNativeModelCatalog,
+);
+const updateNativeModelMock = vi.mocked(coordinator.updateNativeModel);
 const fetchPromptCatalogMock = vi.mocked(coordinator.fetchPromptCatalog);
 const fetchWorkerPresetCatalogMock = vi.mocked(
   coordinator.fetchWorkerPresetCatalog,
@@ -7932,10 +7939,190 @@ describe("OwnerFlow live shell", () => {
 
     expect(within(models).getByText("GPT-5")).toBeInTheDocument();
     expect(within(models).getByText("Efforts: medium")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Native Models" }),
+    ).not.toBeInTheDocument();
     expect(within(models).queryByText("Test model")).not.toBeInTheDocument();
     expect(
       within(models).queryByText(/Default effort/),
     ).not.toBeInTheDocument();
+  });
+
+  test("refreshes and saves native model settings from the settings sibling section", async () => {
+    const user = userEvent.setup();
+    currentEnvelope = createEnvelope([], "");
+    const idOnlyModel = {
+      id: "native-id-only",
+      model: "native-id-only",
+      displayName: "native-id-only",
+      description: "",
+      hidden: false,
+      isDefault: true,
+      defaultReasoningEffort: "",
+      supportedReasoningEfforts: [],
+    };
+    const initialModels: ModelCatalogState = {
+      status: "ready",
+      models: [idOnlyModel],
+      nativeSettings: { overrides: {} },
+    };
+    const settings = createSettingsSnapshot();
+    settings.models = initialModels;
+    fetchCoordinatorSettingsMock.mockResolvedValue({ revision: 2, settings });
+    const refreshedModels: ModelCatalogState = {
+      ...initialModels,
+      models: [
+        {
+          ...idOnlyModel,
+          contextWindowTokens: 64000,
+          outputReserveTokens: 8000,
+        },
+      ],
+    };
+    refreshNativeModelCatalogMock.mockResolvedValue(refreshedModels);
+    const savedModels: ModelCatalogState = {
+      ...refreshedModels,
+      models: [
+        {
+          ...idOnlyModel,
+          contextWindowTokens: 128000,
+          outputReserveTokens: 0,
+        },
+      ],
+      nativeSettings: {
+        overrides: {
+          "native-id-only": {
+            contextWindowTokens: 128000,
+            outputReserveTokens: 0,
+          },
+        },
+      },
+    };
+    updateNativeModelMock.mockResolvedValue(savedModels);
+
+    render(<App />);
+    await openSystemSettings(user);
+    const nativeModels = await screen.findByRole("region", {
+      name: "Native Models",
+    });
+    const codexConfigurations = screen.getByRole("region", {
+      name: "Codex Configurations",
+    });
+    expect(nativeModels.parentElement).toBe(codexConfigurations.parentElement);
+    await openSettingsSection("Native Models", user);
+    await user.type(screen.getByLabelText("Model ID"), "native-id-only");
+    await user.click(
+      screen.getByRole("button", { name: "Refresh native models" }),
+    );
+    expect(await screen.findByText("64,000")).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText("Context window (tokens)"), "128000");
+    await user.type(screen.getByLabelText("Output reserve (tokens)"), "0");
+    await user.click(
+      screen.getByRole("button", { name: "Save model settings" }),
+    );
+
+    expect(updateNativeModelMock).toHaveBeenCalledWith({
+      model: "native-id-only",
+      settings: { contextWindowTokens: 128000, outputReserveTokens: 0 },
+    });
+    expect(await screen.findByText("128,000")).toBeInTheDocument();
+  });
+
+  test("keeps a successful native catalog mutation over an older settings response", async () => {
+    const user = userEvent.setup();
+    currentEnvelope = createEnvelope([], "");
+    const idOnlyModel = {
+      id: "native-id-only",
+      model: "native-id-only",
+      displayName: "native-id-only",
+      description: "",
+      hidden: false,
+      isDefault: true,
+      defaultReasoningEffort: "",
+      supportedReasoningEfforts: [],
+    };
+    const initialModels: ModelCatalogState = {
+      status: "ready",
+      models: [
+        {
+          ...idOnlyModel,
+          contextWindowTokens: 64000,
+          outputReserveTokens: 8000,
+        },
+      ],
+      nativeSettings: { overrides: {} },
+    };
+    const initialSettings = createSettingsSnapshot();
+    initialSettings.models = initialModels;
+    fetchCoordinatorSettingsMock.mockResolvedValueOnce({
+      revision: 2,
+      settings: initialSettings,
+    });
+    const staleSettings = createSettingsSnapshot();
+    staleSettings.models = initialModels;
+    staleSettings.effectiveConfig = {
+      status: "available",
+      items: [{ key: "Sandbox mode", value: "read-only", source: "system" }],
+    };
+    const pendingSettings = createDeferred<{
+      revision: number;
+      settings: SystemSettingsSnapshot;
+    }>();
+    fetchCoordinatorSettingsMock.mockReturnValueOnce(pendingSettings.promise);
+    const updatedModels: ModelCatalogState = {
+      ...initialModels,
+      models: [
+        {
+          ...idOnlyModel,
+          contextWindowTokens: 128000,
+          outputReserveTokens: 0,
+        },
+      ],
+      nativeSettings: {
+        overrides: {
+          "native-id-only": {
+            contextWindowTokens: 128000,
+            outputReserveTokens: 0,
+          },
+        },
+      },
+    };
+    updateNativeModelMock.mockResolvedValue(updatedModels);
+
+    render(<App />);
+    await openSystemSettings(user);
+    await openSettingsSection("Native Models", user);
+    await user.click(
+      screen.getByRole("button", { name: "Refresh system settings" }),
+    );
+    await waitFor(() =>
+      expect(fetchCoordinatorSettingsMock).toHaveBeenCalledTimes(2),
+    );
+    await user.type(screen.getByLabelText("Model ID"), "native-id-only");
+    await user.type(screen.getByLabelText("Context window (tokens)"), "128000");
+    await user.type(screen.getByLabelText("Output reserve (tokens)"), "0");
+    await user.click(
+      screen.getByRole("button", { name: "Save model settings" }),
+    );
+    expect(await screen.findByText("128,000")).toBeInTheDocument();
+    expect(
+      within(
+        screen.getByRole("group", { name: "Settings refresh status" }),
+      ).getByText("Loading"),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      pendingSettings.resolve({ revision: 3, settings: staleSettings });
+    });
+    expect(await screen.findByText("128,000")).toBeInTheDocument();
+    const config = await openSettingsSection("Effective Configuration", user);
+    expect(within(config).getByText("read-only")).toBeInTheDocument();
+    expect(
+      within(
+        screen.getByRole("group", { name: "Settings refresh status" }),
+      ).getByText("Ready"),
+    ).toBeInTheDocument();
   });
 
   test("edits and saves an OwnerFlow prompt from System Settings", async () => {
@@ -8647,6 +8834,50 @@ describe("OwnerFlow live shell", () => {
         effort: "high",
       }),
     );
+  });
+
+  test("live Add Owner omits effort for an ID-only model", async () => {
+    const user = userEvent.setup();
+    const blankProject = createBlankLiveProject();
+    currentEnvelope = createEnvelope([blankProject], blankProject.id);
+    currentEnvelope.state.runtime.modelCatalog = {
+      status: "ready",
+      models: [
+        {
+          id: "native-id-only",
+          model: "native-id-only",
+          displayName: "native-id-only",
+          description: "",
+          hidden: false,
+          isDefault: true,
+          defaultReasoningEffort: "",
+          supportedReasoningEfforts: [],
+        },
+      ],
+      nativeSettings: { overrides: {} },
+    };
+    createOwnerMock.mockResolvedValueOnce({
+      project: createLiveProjectWithOwner(),
+      owner: createOwnerAgent({ model: "native-id-only", effort: "" }),
+    });
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Blank Live Repo/ });
+    await user.click(
+      within(screen.getByLabelText("Project navigation")).getByRole("button", {
+        name: "Add Owner",
+      }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Add Owner" });
+
+    expect(within(dialog).getByText("Provider default")).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Add Owner" }));
+
+    expect(createOwnerMock).toHaveBeenCalledWith(
+      blankProject.id,
+      expect.objectContaining({ model: "native-id-only" }),
+    );
+    expect(createOwnerMock.mock.calls[0]?.[1]).not.toHaveProperty("effort");
   });
 
   test("opens Owner model and To-do controls from the header gear", async () => {

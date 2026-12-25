@@ -57,6 +57,7 @@ import type {
   ResumeTemporarySessionResponse,
   StateEnvelope,
   SystemSettingsEnvelope,
+  ModelCatalogState,
   TimelinePageAnchor,
   UpdateApprovalRulesRequest,
   UpdateApprovalRulesResponse,
@@ -65,6 +66,7 @@ import type {
   WorkerApprovalRenderDiagnostic,
   UpdateOwnerModelRequest,
   UpdateOwnerModelResponse,
+  UpdateNativeModelRequest,
   WorkerInterruptResponse,
   WorkerSendResponse,
   ContextHistoryResponse,
@@ -264,6 +266,24 @@ export async function fetchCoordinatorSettings(): ApiResult<SystemSettingsEnvelo
   return getJson<SystemSettingsEnvelope>(
     "/api/settings",
     "Failed to load System Settings",
+  );
+}
+
+export async function refreshNativeModelCatalog(): ApiResult<ModelCatalogState> {
+  return requestJson<ModelCatalogState>(
+    "/api/settings/native-models/refresh",
+    {},
+    "POST",
+  );
+}
+
+export async function updateNativeModel(
+  request: UpdateNativeModelRequest,
+): ApiResult<ModelCatalogState> {
+  return requestJson<ModelCatalogState>(
+    "/api/settings/native-models",
+    request,
+    "PUT",
   );
 }
 

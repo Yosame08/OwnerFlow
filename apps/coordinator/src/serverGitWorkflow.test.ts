@@ -15,6 +15,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import type { ProtocolFetch } from "@ownerflow/agent-protocol";
 import type { AppServerTransport } from "./coordinator";
 import { createCoordinatorServer } from "./server";
+import { withEmptyModelList } from "./settings/nativeDiscovery.fixture";
 import type { ProjectTrustStore } from "./project/lifecycle";
 
 class GitWorkflowTransport implements AppServerTransport {
@@ -844,7 +845,7 @@ test("native source Protocol Owner preserves the checkout and rejects unsupporte
         },
       }),
     },
-    protocolFetch,
+    protocolFetch: withEmptyModelList(protocolFetch),
     createAppServer: () => {
       throw new Error("Native runtime must not create App Server");
     },

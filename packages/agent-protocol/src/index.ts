@@ -5,6 +5,10 @@ export * from "./compactionLimit";
 export * from "./compactionEstimate";
 export * from "./compactionHistory";
 export {
+  listOpenAIResponseModels,
+  type OpenAIResponseModelsOptions,
+} from "./openaiModels";
+export {
   OpenAIResponsesProtocol,
   OpenAIResponsesSession,
   createOpenAIResponsesProtocol,

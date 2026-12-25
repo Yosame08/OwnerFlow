@@ -111,6 +111,7 @@ export interface WorkerControllerHost {
     clientCreateWorkerId: string,
   ): PersistedWorkerV1 | undefined;
   getOwner(projectId: string, ownerId: string): Agent | undefined;
+  isProtocolOwner(projectId: string, ownerId: string): boolean;
   getWorkerPreset(name: string): Promise<WorkerPreset | undefined>;
   createPendingWorkerPresetDraft(input: {
     id: string;
@@ -130,7 +131,7 @@ export interface WorkerControllerHost {
     owner: Agent,
     modelChoice: string,
     effortChoice: string,
-  ): { model: string; effort: string };
+  ): { model: string; effort?: string };
   allocateWorkerName(
     projectId: string,
     ownerId: string,
@@ -409,6 +410,8 @@ export class WorkerController {
         this.host.getWorkerSnapshot(projectId, workerId),
       getProject: (projectId) => this.host.getProject(projectId),
       getOwner: (projectId, ownerId) => this.host.getOwner(projectId, ownerId),
+      isProtocolOwner: (projectId, ownerId) =>
+        this.host.isProtocolOwner(projectId, ownerId),
       getWorkerPreset: (name) => this.host.getWorkerPreset(name),
       createPendingWorkerPresetDraft: (input) =>
         this.host.createPendingWorkerPresetDraft(input),

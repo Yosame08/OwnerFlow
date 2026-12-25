@@ -86,7 +86,7 @@ export interface OwnerCreationControllerHost {
   resolveCreateOwnerSettings(
     model: string,
     effort?: string,
-  ): { model: string; effort: string };
+  ): { model: string; effort?: string };
   resolveOwnerEffort(owner: Agent): string | undefined;
   assertProjectLifecycleAllowsMutation(projectId: string): void;
   acquireProjectSourceMutation(projectId: string): Promise<() => void>;

@@ -64,9 +64,7 @@ export function parseProtocolModelCapabilities(
 
   const result: Record<string, ProtocolModelCapability> = Object.create(null);
   if (selectedModel !== undefined && !Object.hasOwn(parsed, selectedModel)) {
-    throw new ProtocolModelCapabilitiesError(
-      `Protocol configuration error: OWNERFLOW_MODEL_CAPABILITIES has no entry for selected model ${selectedModel}`,
-    );
+    return result;
   }
   const entries = Object.entries(parsed).filter(
     ([model]) => selectedModel === undefined || model === selectedModel,
@@ -110,13 +108,8 @@ export function parseProtocolModelCapabilities(
 export function resolveProtocolModelCapabilities(
   raw: string | undefined,
   model: string,
-): ProtocolModelCapability {
+): ProtocolModelCapability | undefined {
+  if (!raw?.trim()) return undefined;
   const table = parseProtocolModelCapabilities(raw, model);
-  const capability = Object.hasOwn(table, model) ? table[model] : undefined;
-  if (!capability) {
-    throw new ProtocolModelCapabilitiesError(
-      `Protocol configuration error: OWNERFLOW_MODEL_CAPABILITIES has no entry for selected model ${model}`,
-    );
-  }
-  return capability;
+  return Object.hasOwn(table, model) ? table[model] : undefined;
 }

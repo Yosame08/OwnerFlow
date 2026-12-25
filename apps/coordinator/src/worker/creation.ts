@@ -11,7 +11,10 @@ import type {
   Worker,
   WorkerPreset,
 } from "@ownerflow/shared";
-import { WORKER_PRESET_INHERIT_OWNER } from "@ownerflow/shared";
+import {
+  PROVIDER_DEFAULT_EFFORT,
+  WORKER_PRESET_INHERIT_OWNER,
+} from "@ownerflow/shared";
 import { validateProtocolCompactionTokenLimit } from "@ownerflow/agent-protocol";
 import { formatAppServerError } from "../app-server/client";
 import type { CoordinatorLogRecord } from "../diagnostics/logger";
@@ -51,6 +54,7 @@ export interface WorkerCreationControllerHost {
   ): { project: Project; owner: Agent; worker: Worker } | undefined;
   getProject(projectId: string): Project | undefined;
   getOwner(projectId: string, ownerId: string): Agent | undefined;
+  isProtocolOwner(projectId: string, ownerId: string): boolean;
   getWorkerPreset(name: string): Promise<WorkerPreset | undefined>;
   createPendingWorkerPresetDraft(input: {
     id: string;
@@ -70,7 +74,7 @@ export interface WorkerCreationControllerHost {
     owner: Agent,
     modelChoice: string,
     effortChoice: string,
-  ): { model: string; effort: string };
+  ): { model: string; effort?: string };
   allocateWorkerName(
     projectId: string,
     ownerId: string,
@@ -235,14 +239,32 @@ export class WorkerCreationController {
 
   private resolveRetrySetting(
     value: string | undefined,
-    existing: string,
+    existing: string | undefined,
     field: string,
-  ): string {
+  ): string | undefined {
     if (value === undefined) {
       return existing;
     }
     const requested = this.requireInput(value, field);
-    return requested === WORKER_PRESET_INHERIT_OWNER ? existing : requested;
+    if (requested === WORKER_PRESET_INHERIT_OWNER) return existing;
+    if (field === "effort" && requested.trim() === PROVIDER_DEFAULT_EFFORT) {
+      return undefined;
+    }
+    return requested;
+  }
+
+  private normalizeCustomWorkerEffort(
+    value: string | undefined,
+    isProtocolOwner: boolean,
+  ): string | undefined {
+    const normalized = value?.trim() ?? "";
+    if (normalized === PROVIDER_DEFAULT_EFFORT) {
+      throw new Error(
+        "Custom Worker requests must omit the provider-default effort",
+      );
+    }
+    if (!isProtocolOwner) return this.requireInput(value, "effort");
+    return normalized || undefined;
   }
 
   private requireTokenLimit(
@@ -263,25 +285,40 @@ export class WorkerCreationController {
     clientCreateWorkerId: string,
     task: string,
     existing: EffectiveWorkerCreateRequest,
+    isProtocolOwner: boolean,
   ): EffectiveWorkerCreateRequest {
     const message = this.requireInput(request.message, "message");
     const modelAutoCompactTokenLimit = validateProtocolCompactionTokenLimit(
       request.modelAutoCompactTokenLimit ?? existing.modelAutoCompactTokenLimit,
     );
+    if (
+      request.preset !== undefined &&
+      !isProtocolOwner &&
+      request.effort?.trim() === PROVIDER_DEFAULT_EFFORT
+    ) {
+      throw new Error(
+        "Provider default effort is unavailable for an App Server Worker",
+      );
+    }
     if (request.preset !== undefined && request.custom === undefined) {
       const preset = this.requireExactName(request.preset, "preset");
+      const effort = this.resolveRetrySetting(
+        request.effort,
+        existing.effort,
+        "effort",
+      );
       return {
         clientCreateWorkerId,
         task,
         message,
         preset,
         name: existing.name,
-        model: this.resolveRetrySetting(request.model, existing.model, "model"),
-        effort: this.resolveRetrySetting(
-          request.effort,
-          existing.effort,
-          "effort",
-        ),
+        model: this.resolveRetrySetting(
+          request.model,
+          existing.model,
+          "model",
+        )!,
+        ...(effort === undefined ? {} : { effort }),
         systemPrompt: this.resolveOverride(
           request.systemPrompt,
           existing.systemPrompt,
@@ -297,8 +334,11 @@ export class WorkerCreationController {
       throw new Error("Exactly one of preset or custom is required");
     }
     const custom = this.requireExactName(request.custom, "custom");
+    const effortChoice = this.normalizeCustomWorkerEffort(
+      request.effort,
+      isProtocolOwner,
+    );
     const modelChoice = this.requireInput(request.model, "model");
-    const effortChoice = this.requireInput(request.effort, "effort");
     const systemPrompt = this.requireInput(
       request.systemPrompt,
       "system_prompt",
@@ -310,14 +350,19 @@ export class WorkerCreationController {
     ) {
       throw new Error("workspaceAccess must be read-only or workspace-write");
     }
+    const effort = this.resolveRetrySetting(
+      effortChoice,
+      existing.effort,
+      "effort",
+    );
     return {
       clientCreateWorkerId,
       task,
       message,
       custom,
       name: existing.name,
-      model: this.resolveRetrySetting(modelChoice, existing.model, "model"),
-      effort: this.resolveRetrySetting(effortChoice, existing.effort, "effort"),
+      model: this.resolveRetrySetting(modelChoice, existing.model, "model")!,
+      ...(effort === undefined ? {} : { effort }),
       systemPrompt,
       workspaceAccess,
       modelContextWindow:
@@ -429,6 +474,7 @@ export class WorkerCreationController {
     if (!owner.worktreePath) {
       throw new Error("Owner worktree is not available");
     }
+    const isProtocolOwner = this.host.isProtocolOwner(projectId, ownerId);
 
     const pendingKey = projectId + ":" + clientCreateWorkerId;
     const pendingCreation = this.pendingWorkerCreationsById.get(pendingKey);
@@ -438,6 +484,7 @@ export class WorkerCreationController {
         clientCreateWorkerId,
         task,
         pendingCreation.request,
+        isProtocolOwner,
       );
       if (!sameCreateWorkerRequest(pendingCreation.request, retryRequest)) {
         throw new Error(
@@ -493,6 +540,7 @@ export class WorkerCreationController {
         clientCreateWorkerId,
         task,
         existingRequest,
+        isProtocolOwner,
       );
       if (!sameCreateWorkerRequest(existingRequest, retryRequest)) {
         throw new Error(
@@ -527,7 +575,7 @@ export class WorkerCreationController {
       const resolvedSettings = this.host.resolveWorkerSettings(
         owner,
         modelChoice,
-        effortChoice,
+        effortChoice ?? "",
       );
       effectiveFields = {
         preset: preset.name,
@@ -538,7 +586,9 @@ export class WorkerCreationController {
           "system_prompt",
         ),
         model: resolvedSettings.model,
-        effort: resolvedSettings.effort,
+        ...(resolvedSettings.effort === undefined
+          ? {}
+          : { effort: resolvedSettings.effort }),
         workspaceAccess,
         ...(request.modelContextWindow === undefined &&
         preset.modelContextWindow === undefined
@@ -558,8 +608,11 @@ export class WorkerCreationController {
         throw new Error("Exactly one of preset or custom is required");
       }
       const customName = this.requireExactName(request.custom, "custom");
+      const effortChoice = this.normalizeCustomWorkerEffort(
+        request.effort,
+        isProtocolOwner,
+      );
       const modelChoice = this.requireInput(request.model, "model");
-      const effortChoice = this.requireInput(request.effort, "effort");
       const systemPrompt = this.requireInput(
         request.systemPrompt,
         "system_prompt",
@@ -574,14 +627,18 @@ export class WorkerCreationController {
       const resolvedSettings = this.host.resolveWorkerSettings(
         owner,
         modelChoice,
-        effortChoice,
+        effortChoice ?? "",
       );
       // Validate before persistence; later Worker startup failures retain this draft.
+      const presetEffort =
+        effortChoice === WORKER_PRESET_INHERIT_OWNER
+          ? WORKER_PRESET_INHERIT_OWNER
+          : (resolvedSettings.effort ?? PROVIDER_DEFAULT_EFFORT);
       await this.host.createPendingWorkerPresetDraft({
         id: clientCreateWorkerId,
         name: customName,
         model: modelChoice,
-        effort: effortChoice,
+        effort: presetEffort,
         systemPrompt,
         workspaceAccess,
         ...(modelContextWindow === undefined ? {} : { modelContextWindow }),
@@ -591,13 +648,15 @@ export class WorkerCreationController {
         task,
         message,
         modelChoice,
-        effortChoice,
+        effortChoice: presetEffort,
       });
       effectiveFields = {
         custom: customName,
         name: "",
         model: resolvedSettings.model,
-        effort: resolvedSettings.effort,
+        ...(resolvedSettings.effort === undefined
+          ? {}
+          : { effort: resolvedSettings.effort }),
         systemPrompt,
         workspaceAccess,
         ...(modelContextWindow === undefined ? {} : { modelContextWindow }),
@@ -726,7 +785,7 @@ export class WorkerCreationController {
           presetId,
           ...(preset ? { sourcePresetRecordId: preset.recordId } : {}),
           model,
-          effort,
+          ...(effort === undefined ? {} : { effort }),
           ...(normalizedRequest.modelContextWindow === undefined
             ? {}
             : { modelContextWindow: normalizedRequest.modelContextWindow }),

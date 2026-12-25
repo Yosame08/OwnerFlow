@@ -7,6 +7,8 @@ import {
   fetchConversationTimeline,
   fetchCoordinatorState,
   fetchCoordinatorSettings,
+  refreshNativeModelCatalog,
+  updateNativeModel,
   fetchOwnerTodos,
   updateOwnerTodo,
   fetchOwnerCheckoutChanges,
@@ -476,6 +478,54 @@ describe("Coordinator HTTP client", () => {
       headers: { "x-ownerflow-activity-details": "lazy" },
       signal: undefined,
     });
+  });
+
+  test("refreshes and updates native model settings with their explicit API requests", async () => {
+    const catalog = {
+      status: "ready" as const,
+      models: [],
+      nativeSettings: { overrides: {} },
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => catalog });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(refreshNativeModelCatalog()).resolves.toEqual(catalog);
+    await expect(
+      updateNativeModel({
+        model: "vendor/model-x",
+        settings: { contextWindowTokens: 64000, outputReserveTokens: 0 },
+      }),
+    ).resolves.toEqual(catalog);
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/settings/native-models/refresh",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-ownerflow-activity-details": "lazy",
+        },
+        body: "{}",
+      },
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/settings/native-models",
+      {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          "x-ownerflow-activity-details": "lazy",
+        },
+        body: JSON.stringify({
+          model: "vendor/model-x",
+          settings: { contextWindowTokens: 64000, outputReserveTokens: 0 },
+        }),
+      },
+    );
   });
 
   test("fetches a conversation page with its scope, anchor, and lazy details", async () => {

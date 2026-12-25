@@ -250,6 +250,79 @@ test("keeps To-dos collapsible and shows completed items and references on deman
   expect(fetchOwnerTodosMock).toHaveBeenCalledWith(agent.id, project.id);
 });
 
+test("switches an Owner to an ID-only model without sending an empty effort", async () => {
+  const user = userEvent.setup();
+  const onChangeOwnerModel = vi.fn();
+  const idOnlyCatalog: ModelCatalogState = {
+    status: "ready",
+    models: [
+      ...modelCatalog.models,
+      {
+        id: "native-id-only",
+        model: "native-id-only",
+        displayName: "native-id-only",
+        description: "",
+        hidden: false,
+        isDefault: false,
+        defaultReasoningEffort: "",
+        supportedReasoningEfforts: [],
+      },
+    ],
+    nativeSettings: { overrides: {} },
+  };
+  render(
+    <OwnerSettingsPanel
+      project={project}
+      agent={agent}
+      modelCatalog={idOnlyCatalog}
+      canChangeModel
+      onChangeOwnerModel={onChangeOwnerModel}
+    />,
+  );
+
+  await user.selectOptions(
+    screen.getByRole("combobox", { name: "Model" }),
+    "native-id-only",
+  );
+
+  expect(onChangeOwnerModel).toHaveBeenCalledWith("native-id-only", "");
+  expect(await screen.findByText("To-do (1)")).toBeInTheDocument();
+});
+
+test("shows Provider default for an ID-only Owner model", async () => {
+  const idOnlyCatalog: ModelCatalogState = {
+    status: "ready",
+    models: [
+      {
+        id: "native-id-only",
+        model: "native-id-only",
+        displayName: "native-id-only",
+        description: "",
+        hidden: false,
+        isDefault: true,
+        defaultReasoningEffort: "",
+        supportedReasoningEfforts: [],
+      },
+    ],
+    nativeSettings: { overrides: {} },
+  };
+  render(
+    <OwnerSettingsPanel
+      project={project}
+      agent={{ ...agent, model: "native-id-only", effort: "" }}
+      modelCatalog={idOnlyCatalog}
+      canChangeModel
+      onChangeOwnerModel={() => undefined}
+    />,
+  );
+
+  expect(screen.getByText("Provider default")).toBeInTheDocument();
+  expect(
+    screen.queryByRole("combobox", { name: "Effort" }),
+  ).not.toBeInTheDocument();
+  expect(await screen.findByText("To-do (1)")).toBeInTheDocument();
+});
+
 test("opens supported To-do document references and keeps unsupported refs visible", async () => {
   const user = userEvent.setup();
   const onOpenDocumentReference = vi.fn(() => true);

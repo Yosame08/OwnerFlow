@@ -97,7 +97,12 @@ export function TemporarySessionDialog({
   const presetOptions = presetCatalog;
   const modelOptions = getModelSelectOptions(modelCatalog, model);
   const effortOptions = getEffortSelectOptions(modelCatalog, model, effort);
-  const effortSelection = resolveEffortSelection(modelCatalog, model, effort);
+  const effortSelection = resolveEffortSelection(
+    modelCatalog,
+    model,
+    effort,
+    false,
+  );
 
   const submit = async () => {
     if (!title.trim()) {

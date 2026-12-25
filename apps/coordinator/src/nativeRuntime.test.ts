@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
   ModelCatalogState,
+  NativeModelOverride,
   PersistedOwnerV1,
   PersistedProjectV1,
   PersistedStateV1,
@@ -43,13 +44,33 @@ function trustStore(isTrustedRoot = false): ProjectTrustStore {
   };
 }
 
+function modelListResponse(modelIds: string[]): Response {
+  return new Response(
+    JSON.stringify({ data: modelIds.map((id) => ({ id })) }),
+    { headers: { "content-type": "application/json" } },
+  );
+}
+
+function nativeFetch(modelIds: string[]) {
+  return vi.fn(async (_url: string | URL, init?: RequestInit) => {
+    if (init?.method === "GET") return modelListResponse(modelIds);
+    return new Response(
+      `event: response.completed\ndata: ${JSON.stringify({
+        type: "response.completed",
+        response: { id: "synthetic-response", status: "completed" },
+      })}\n\n`,
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  });
+}
+
 test("native boot loads only synthetic Protocol catalog and never creates App Server", async () => {
   dataRoot = await mkdtemp(join(tmpdir(), "ownerflow-native-runtime-"));
   vi.stubEnv("OWNERFLOW_DATA_DIR", dataRoot);
   const createAppServer = vi.fn((): AppServerTransport => {
     throw new Error("native runtime must not construct App Server");
   });
-  const protocolFetch = vi.fn();
+  const protocolFetch = nativeFetch(["fixture-model"]);
   const coordinator = new Coordinator({
     runtimeKind: "protocol",
     protocolEnv: {
@@ -65,7 +86,8 @@ test("native boot loads only synthetic Protocol catalog and never creates App Se
 
   await coordinator.start();
   expect(createAppServer).not.toHaveBeenCalled();
-  expect(protocolFetch).not.toHaveBeenCalled();
+  expect(protocolFetch).toHaveBeenCalledTimes(1);
+  expect(protocolFetch.mock.calls[0]?.[0]).toContain("/v1/models");
   expect(coordinator.snapshot().runtime).toMatchObject({
     status: "ready",
     message: "Native Protocol ready",
@@ -87,6 +109,46 @@ test("native boot loads only synthetic Protocol catalog and never creates App Se
   await coordinator.shutdown();
 });
 
+test("concurrent native refreshes share one ordered discovery request", async () => {
+  dataRoot = await mkdtemp(join(tmpdir(), "ownerflow-native-refresh-order-"));
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataRoot);
+  let completeRefresh!: (response: Response) => void;
+  let fetchCount = 0;
+  const protocolFetch = vi.fn(
+    async (_url: string | URL, init?: RequestInit) => {
+      if (init?.method !== "GET") {
+        return new Response("Unexpected model request", { status: 500 });
+      }
+      fetchCount += 1;
+      if (fetchCount === 1) return modelListResponse(["startup-model"]);
+      return await new Promise<Response>((resolve) => {
+        completeRefresh = resolve;
+      });
+    },
+  );
+  const coordinator = new Coordinator({
+    runtimeKind: "protocol",
+    protocolEnv: { OPENAI_API_KEY: "synthetic-refresh-key" },
+    protocolFetch: protocolFetch as never,
+    nativeTrustStore: trustStore(),
+    persistedStateReader: async () => emptyState(),
+    persistedStateWriter: async () => undefined,
+  });
+  await coordinator.start();
+
+  const first = coordinator.refreshNativeModelCatalog();
+  const second = coordinator.refreshNativeModelCatalog();
+  await vi.waitFor(() => expect(fetchCount).toBe(2));
+  completeRefresh(modelListResponse(["refreshed-model"]));
+  const catalogs = await Promise.all([first, second]);
+  expect(catalogs[0]).toEqual(catalogs[1]);
+  expect(catalogs[0].models.map((model) => model.model)).toEqual([
+    "refreshed-model",
+  ]);
+  expect(protocolFetch).toHaveBeenCalledTimes(2);
+  await coordinator.shutdown();
+});
+
 test("native model catalog is shared by startup, settings, and refresh without App Server or config disclosure", async () => {
   dataRoot = await mkdtemp(join(tmpdir(), "ownerflow-native-settings-"));
   vi.stubEnv("OWNERFLOW_DATA_DIR", dataRoot);
@@ -103,7 +165,15 @@ test("native model catalog is shared by startup, settings, and refresh without A
   const createAppServer = vi.fn((): AppServerTransport => {
     throw new Error("Native settings must not construct App Server");
   });
-  const protocolFetch = vi.fn();
+  let discoveredIds = ["remote-settings-model"];
+  let modelListFailed = false;
+  const protocolFetch = vi.fn(async (_url: string | URL, init?: RequestInit) =>
+    init?.method === "GET"
+      ? modelListFailed
+        ? new Response("provider unavailable", { status: 503 })
+        : modelListResponse(discoveredIds)
+      : new Response("Unexpected model request", { status: 500 }),
+  );
   const server = await createCoordinatorServer({
     host: "127.0.0.1",
     port: 0,
@@ -132,10 +202,10 @@ test("native model catalog is shared by startup, settings, and refresh without A
     state: { runtime: { modelCatalog?: ModelCatalogState } };
   };
   const refreshedCatalog = stateBody.state.runtime.modelCatalog;
-  expect(startupCatalog).toMatchObject({
-    status: "ready",
-    models: [
-      {
+  expect(startupCatalog).toMatchObject({ status: "ready" });
+  expect(startupCatalog?.models).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
         id: "settings-native-model",
         model: "settings-native-model",
         defaultReasoningEffort: "high",
@@ -143,9 +213,15 @@ test("native model catalog is shared by startup, settings, and refresh without A
           { reasoningEffort: "medium", description: "" },
           { reasoningEffort: "high", description: "" },
         ],
-      },
-    ],
-  });
+      }),
+      expect.objectContaining({
+        id: "remote-settings-model",
+        model: "remote-settings-model",
+        defaultReasoningEffort: "",
+        supportedReasoningEfforts: [],
+      }),
+    ]),
+  );
   expect(settingsCatalog).toEqual(startupCatalog);
   expect(refreshedCatalog).toEqual(startupCatalog);
   const publicResponse = JSON.stringify({ startupCatalog, settingsCatalog });
@@ -153,7 +229,110 @@ test("native model catalog is shared by startup, settings, and refresh without A
   expect(publicResponse).not.toContain(baseUrl);
   expect(publicResponse).not.toContain(rawCapabilities);
   expect(createAppServer).not.toHaveBeenCalled();
-  expect(protocolFetch).not.toHaveBeenCalled();
+  expect(protocolFetch).toHaveBeenCalledTimes(1);
+  expect(protocolFetch.mock.calls[0]?.[0]).toContain("/v1/models");
+
+  const settings: NativeModelOverride = {
+    contextWindowTokens: 64_000,
+    outputReserveTokens: 4_000,
+    supportedReasoningEfforts: ["medium"],
+    defaultReasoningEffort: "medium",
+  };
+  const updateResponse = await fetch(
+    server.url + "/api/settings/native-models",
+    {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "settings-native-model", settings }),
+    },
+  );
+  expect(updateResponse.status).toBe(200);
+  const updatedCatalog = (await updateResponse.json()) as ModelCatalogState;
+  expect(updatedCatalog.models).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        model: "settings-native-model",
+        contextWindowTokens: 64_000,
+        outputReserveTokens: 4_000,
+        defaultReasoningEffort: "medium",
+        supportedReasoningEfforts: [
+          { reasoningEffort: "medium", description: "" },
+        ],
+      }),
+    ]),
+  );
+  expect(updatedCatalog.nativeSettings?.overrides).toMatchObject({
+    "settings-native-model": settings,
+  });
+  const updatedStateResponse = await fetch(server.url + "/api/state");
+  const updatedStateBody = (await updatedStateResponse.json()) as {
+    state: { runtime: { modelCatalog?: ModelCatalogState } };
+  };
+  expect(updatedStateBody.state.runtime.modelCatalog).toEqual(updatedCatalog);
+  const updatedSettingsResponse = await fetch(server.url + "/api/settings");
+  const updatedSettingsBody = (await updatedSettingsResponse.json()) as {
+    settings: { models: ModelCatalogState };
+  };
+  expect(updatedSettingsBody.settings.models).toEqual(updatedCatalog);
+  expect(protocolFetch).toHaveBeenCalledTimes(1);
+
+  const clearResponse = await fetch(
+    server.url + "/api/settings/native-models",
+    {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "settings-native-model", settings: null }),
+    },
+  );
+  expect(clearResponse.status).toBe(200);
+  const clearedCatalog = (await clearResponse.json()) as ModelCatalogState;
+  expect(clearedCatalog.models).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        model: "settings-native-model",
+        contextWindowTokens: 192_000,
+        outputReserveTokens: 12_000,
+        defaultReasoningEffort: "high",
+      }),
+    ]),
+  );
+
+  discoveredIds = ["refreshed-id-only-model"];
+  const refreshResponse = await fetch(
+    server.url + "/api/settings/native-models/refresh",
+    { method: "POST" },
+  );
+  expect(refreshResponse.status).toBe(200);
+  const refreshed = (await refreshResponse.json()) as ModelCatalogState;
+  expect(refreshed.models).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        model: "refreshed-id-only-model",
+        defaultReasoningEffort: "",
+        supportedReasoningEfforts: [],
+      }),
+    ]),
+  );
+  expect(protocolFetch).toHaveBeenCalledTimes(2);
+  expect(
+    protocolFetch.mock.calls.every(([url]) =>
+      String(url).endsWith("/v1/models"),
+    ),
+  ).toBe(true);
+
+  modelListFailed = true;
+  const failedRefreshResponse = await fetch(
+    server.url + "/api/settings/native-models/refresh",
+    { method: "POST" },
+  );
+  expect(failedRefreshResponse.status).toBe(200);
+  const failedRefresh =
+    (await failedRefreshResponse.json()) as ModelCatalogState;
+  expect(failedRefresh.nativeSettings?.discoveryError).toBe(
+    "Model list request failed with HTTP 503",
+  );
+  expect(failedRefresh.models).toEqual(refreshed.models);
+  expect(protocolFetch).toHaveBeenCalledTimes(3);
   await server.close();
 });
 
@@ -271,6 +450,9 @@ test("native legacy Owner display default is not sent as selected effort after b
   const requestBodies: Array<Record<string, unknown>> = [];
   const protocolFetch = vi.fn(
     async (_url: string | URL, init?: RequestInit) => {
+      if (init?.method === "GET") {
+        return modelListResponse(["fixture-model"]);
+      }
       requestBodies.push(
         JSON.parse(String(init?.body)) as Record<string, unknown>,
       );
@@ -429,6 +611,105 @@ test("default boot still initializes App Server with no Protocol configuration",
   await coordinator.shutdown();
 });
 
+test("default mode loads native overrides only for historical Protocol agents and applies them to their budgets", async () => {
+  dataRoot = await mkdtemp(
+    join(tmpdir(), "ownerflow-appserver-native-budget-"),
+  );
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataRoot);
+  await writeFile(
+    join(dataRoot, "native-models.json"),
+    JSON.stringify({
+      version: 1,
+      overrides: {
+        "shared-model": {
+          contextWindowTokens: 64_000,
+          outputReserveTokens: 4_000,
+        },
+      },
+    }),
+  );
+  const coordinator = new Coordinator({
+    protocolEnv: {
+      OPENAI_API_KEY: "synthetic-historical-protocol-key",
+      OWNERFLOW_MODEL_CAPABILITIES: JSON.stringify({
+        "shared-model": {
+          contextWindowTokens: 128_000,
+          outputReserveTokens: 8_000,
+        },
+        "env-only-model": {
+          contextWindowTokens: 96_000,
+          outputReserveTokens: 6_000,
+        },
+      }),
+    },
+    persistedStateReader: async () => emptyState(),
+    persistedStateWriter: async () => undefined,
+  });
+  const internals = coordinator as unknown as {
+    loadNativeModelSettingsForPersistedState(
+      state: PersistedStateV1,
+    ): Promise<void>;
+    nativeModelSettingsStore: {
+      snapshot(): Record<string, NativeModelOverride>;
+    };
+    resolveNativeProtocolModelCapabilities(
+      model: string,
+    ): { contextWindowTokens: number; outputReserveTokens: number } | undefined;
+  };
+  await internals.loadNativeModelSettingsForPersistedState(emptyState());
+  expect(internals.nativeModelSettingsStore.snapshot()).toEqual({});
+
+  const historicalState: PersistedStateV1 = {
+    version: 1,
+    projects: [
+      {
+        id: "project-historical-protocol",
+        name: "Historical Protocol",
+        repoRoot: join(dataRoot, "repo"),
+        gitCommonDir: join(dataRoot, "repo", ".git"),
+        importedAt: new Date(0).toISOString(),
+        trust: "trusted",
+        owners: [
+          {
+            id: "historical-protocol-owner",
+            clientCreateOwnerId: "historical-owner-create",
+            name: "Historical Owner",
+            prompt: "Synthetic prompt",
+            model: "shared-model",
+            branch: "owner/historical",
+            worktreePath: join(dataRoot, "owner"),
+            threadId: "historical-protocol-thread",
+            runtimeKind: "protocol",
+            protocolRef: {
+              version: 1,
+              runtimeId: "historical-protocol-runtime",
+              sessionId: "historical-protocol-session",
+              provider: "openai-responses",
+            },
+          },
+        ],
+      },
+    ],
+  };
+  await internals.loadNativeModelSettingsForPersistedState(historicalState);
+  expect(internals.nativeModelSettingsStore.snapshot()).toMatchObject({
+    "shared-model": {
+      contextWindowTokens: 64_000,
+      outputReserveTokens: 4_000,
+    },
+  });
+  expect(
+    internals.resolveNativeProtocolModelCapabilities("shared-model"),
+  ).toEqual({ contextWindowTokens: 64_000, outputReserveTokens: 4_000 });
+  expect(
+    internals.resolveNativeProtocolModelCapabilities("env-only-model"),
+  ).toEqual({ contextWindowTokens: 96_000, outputReserveTokens: 6_000 });
+  expect(
+    internals.resolveNativeProtocolModelCapabilities("unconfigured-model"),
+  ).toBeUndefined();
+  await coordinator.shutdown();
+});
+
 test("native catalog failures remain explicit and do not initialize App Server", async () => {
   dataRoot = await mkdtemp(join(tmpdir(), "ownerflow-native-invalid-"));
   vi.stubEnv("OWNERFLOW_DATA_DIR", dataRoot);
@@ -446,6 +727,7 @@ test("native catalog failures remain explicit and do not initialize App Server",
         },
       }),
     },
+    protocolFetch: nativeFetch(["fixture-model"]) as never,
     createAppServer,
     nativeTrustStore: trustStore(),
     persistedStateReader: async () => emptyState(),
@@ -455,13 +737,59 @@ test("native catalog failures remain explicit and do not initialize App Server",
   await coordinator.start();
   expect(createAppServer).not.toHaveBeenCalled();
   expect(coordinator.snapshot().runtime).toMatchObject({
-    status: "error",
-    message: "Native Protocol configuration is unavailable",
+    status: "ready",
+    message: "Native Protocol ready",
     modelCatalog: {
-      status: "error",
-      error:
-        "Native model catalog entry for model fixture-model requires supportedReasoningEfforts",
+      status: "ready",
+      models: [
+        {
+          model: "fixture-model",
+          defaultReasoningEffort: "",
+          supportedReasoningEfforts: [],
+        },
+      ],
     },
+  });
+  await coordinator.shutdown();
+});
+
+test("missing API key remains an error after manual model entry and still permits settings repair", async () => {
+  dataRoot = await mkdtemp(join(tmpdir(), "ownerflow-native-missing-key-"));
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataRoot);
+  const protocolFetch = vi.fn();
+  const coordinator = new Coordinator({
+    runtimeKind: "protocol",
+    protocolEnv: {},
+    protocolFetch: protocolFetch as never,
+    nativeTrustStore: trustStore(),
+    persistedStateReader: async () => emptyState(),
+    persistedStateWriter: async () => undefined,
+  });
+  await coordinator.start();
+  expect(coordinator.snapshot().runtime).toMatchObject({
+    status: "error",
+    detail: "Protocol configuration error: OPENAI_API_KEY is not set",
+  });
+  expect(protocolFetch).not.toHaveBeenCalled();
+
+  const catalog = await coordinator.updateNativeModelSettings({
+    model: "manual-id-only-model",
+    settings: {},
+  });
+  expect(catalog).toMatchObject({
+    status: "ready",
+    models: [
+      {
+        model: "manual-id-only-model",
+        defaultReasoningEffort: "",
+        supportedReasoningEfforts: [],
+      },
+    ],
+  });
+  expect(coordinator.snapshot().runtime).toMatchObject({
+    status: "error",
+    detail: "Protocol configuration error: OPENAI_API_KEY is not set",
+    modelCatalog: { status: "ready" },
   });
   await coordinator.shutdown();
 });
@@ -510,6 +838,7 @@ test("native boot does not inspect, restore, or wake an untrusted persisted proj
       OPENAI_API_KEY: "synthetic-native-key",
       OWNERFLOW_MODEL_CAPABILITIES: modelCapabilities,
     },
+    protocolFetch: nativeFetch(["fixture-model"]) as never,
     createProtocol: protocolFactory,
     createAppServer,
     nativeTrustStore: trustStore(false),
@@ -593,6 +922,7 @@ test("native bootstrap restores only Protocol agents and gates App Server queues
       OPENAI_API_KEY: "synthetic-native-key",
       OWNERFLOW_MODEL_CAPABILITIES: modelCapabilities,
     },
+    protocolFetch: nativeFetch(["fixture-model"]) as never,
     createProtocol: protocolFactory,
     createAppServer,
     nativeTrustStore: trustStore(true),

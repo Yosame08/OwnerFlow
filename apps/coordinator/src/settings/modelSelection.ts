@@ -1,4 +1,7 @@
-import { WORKER_PRESET_INHERIT_OWNER } from "@ownerflow/shared";
+import {
+  PROVIDER_DEFAULT_EFFORT,
+  WORKER_PRESET_INHERIT_OWNER,
+} from "@ownerflow/shared";
 import type {
   Agent,
   ModelCatalogModel,
@@ -29,9 +32,23 @@ function requireCatalogEffort(
   model: string,
   effort: string | undefined,
   currentEffort?: string,
-): string {
+  useCatalogDefault = false,
+): string | undefined {
   const modelEntry = requireCatalogModel(catalog, model);
-  const selectedEffort = effort ?? currentEffort;
+  const selectedEffort =
+    effort ??
+    currentEffort ??
+    (useCatalogDefault
+      ? modelEntry.defaultReasoningEffort || undefined
+      : undefined);
+  if (modelEntry.supportedReasoningEfforts.length === 0) {
+    if (selectedEffort) {
+      throw new Error(
+        "Selected reasoning effort is not available for the selected model",
+      );
+    }
+    return undefined;
+  }
   if (!selectedEffort) {
     throw new Error("Reasoning effort is required for the selected model");
   }
@@ -51,10 +68,13 @@ export function resolveOwnerEffort(
   catalog: ModelCatalogState | undefined,
   owner: Agent,
 ): string | undefined {
+  if (owner.effort === PROVIDER_DEFAULT_EFFORT) return undefined;
   if (owner.effort) return owner.effort;
   if (!owner.model || catalog?.status !== "ready") return undefined;
-  return catalog.models.find((model) => model.model === owner.model)
-    ?.defaultReasoningEffort;
+  const defaultEffort = catalog.models.find(
+    (model) => model.model === owner.model,
+  )?.defaultReasoningEffort;
+  return defaultEffort || undefined;
 }
 
 export function resolveWorkerCreationSettings(
@@ -62,7 +82,7 @@ export function resolveWorkerCreationSettings(
   owner: Agent,
   modelChoice: string,
   effortChoice: string,
-): { model: string; effort: string } {
+): { model: string; effort?: string } {
   const requestedModel = modelChoice.trim();
   const model =
     requestedModel === WORKER_PRESET_INHERIT_OWNER
@@ -71,11 +91,41 @@ export function resolveWorkerCreationSettings(
   if (!model)
     throw new Error("Owner model is required for inherited Worker settings");
   const requestedEffort = effortChoice.trim();
-  const effort =
+  const modelEntry = requireCatalogModel(catalog, model);
+  if (requestedEffort === PROVIDER_DEFAULT_EFFORT) {
+    if (
+      !catalog?.nativeSettings ||
+      modelEntry.supportedReasoningEfforts.length > 0
+    ) {
+      throw new Error(
+        "Provider default effort is unavailable for the selected model",
+      );
+    }
+    return { model };
+  }
+  const inheritedEffort =
     requestedEffort === WORKER_PRESET_INHERIT_OWNER
       ? resolveOwnerEffort(catalog, owner)
-      : requestedEffort;
-  return { model, effort: requireCatalogEffort(catalog, model, effort) };
+      : undefined;
+  if (
+    requestedEffort === WORKER_PRESET_INHERIT_OWNER &&
+    inheritedEffort === undefined &&
+    catalog?.nativeSettings
+  ) {
+    return { model };
+  }
+  const effort =
+    requestedEffort === WORKER_PRESET_INHERIT_OWNER
+      ? inheritedEffort
+      : requestedEffort || undefined;
+  const resolvedEffort = requireCatalogEffort(
+    catalog,
+    model,
+    effort,
+    undefined,
+    requestedEffort === "" && catalog?.nativeSettings !== undefined,
+  );
+  return { model, ...(resolvedEffort ? { effort: resolvedEffort } : {}) };
 }
 
 export function assertWorkerPresetSettings(
@@ -85,13 +135,40 @@ export function assertWorkerPresetSettings(
   const modelChoice = fields.model.trim();
   const effortChoice = fields.effort.trim();
   if (modelChoice !== WORKER_PRESET_INHERIT_OWNER) {
-    requireCatalogModel(catalog, modelChoice);
+    const model = requireCatalogModel(catalog, modelChoice);
+    if (effortChoice === PROVIDER_DEFAULT_EFFORT) {
+      if (
+        !catalog?.nativeSettings ||
+        model.supportedReasoningEfforts.length > 0
+      ) {
+        throw new Error(
+          "Provider default effort is unavailable for the selected model",
+        );
+      }
+      return;
+    }
     if (effortChoice !== WORKER_PRESET_INHERIT_OWNER) {
-      requireCatalogEffort(catalog, modelChoice, effortChoice);
+      requireCatalogEffort(
+        catalog,
+        modelChoice,
+        effortChoice || undefined,
+        undefined,
+        effortChoice === "",
+      );
     }
     return;
   }
-  if (effortChoice === WORKER_PRESET_INHERIT_OWNER) return;
+  if (
+    effortChoice === WORKER_PRESET_INHERIT_OWNER ||
+    effortChoice === PROVIDER_DEFAULT_EFFORT
+  ) {
+    if (effortChoice === PROVIDER_DEFAULT_EFFORT && !catalog?.nativeSettings) {
+      throw new Error(
+        "Provider default effort is unavailable for the selected model",
+      );
+    }
+    return;
+  }
   if (!catalog || catalog.status === "loading") {
     throw new Error("Model catalog is still loading");
   }
@@ -112,16 +189,17 @@ export function resolveCreateOwnerSettings(
   catalog: ModelCatalogState | undefined,
   model: string,
   effort: string | undefined,
-): { model: string; effort: string } {
+): { model: string; effort?: string } {
   const modelEntry = requireCatalogModel(catalog, model);
+  const selectedEffort = requireCatalogEffort(
+    catalog,
+    model,
+    effort,
+    modelEntry.defaultReasoningEffort || undefined,
+  );
   return {
     model,
-    effort: requireCatalogEffort(
-      catalog,
-      model,
-      effort,
-      modelEntry.defaultReasoningEffort,
-    ),
+    ...(selectedEffort ? { effort: selectedEffort } : {}),
   };
 }
 
@@ -132,6 +210,14 @@ export function resolveUpdatedOwnerSettings(
   effort: string | undefined,
 ): { model: string; effort: string } {
   const modelEntry = requireCatalogModel(catalog, model);
+  if (modelEntry.supportedReasoningEfforts.length === 0) {
+    if (effort) {
+      throw new Error(
+        "Selected reasoning effort is not available for the selected model",
+      );
+    }
+    throw new Error("Reasoning effort is required for the selected model");
+  }
   const currentEffort = effort ?? resolveOwnerEffort(catalog, owner);
   const selectedEffort = modelEntry.supportedReasoningEfforts.find(
     (option) => option.reasoningEffort === currentEffort,
@@ -158,7 +244,8 @@ export function sameModelCatalog(
     left.status !== right.status ||
     left.error !== right.error ||
     left.nextCursor !== right.nextCursor ||
-    left.models.length !== right.models.length
+    left.models.length !== right.models.length ||
+    JSON.stringify(left.nativeSettings) !== JSON.stringify(right.nativeSettings)
   )
     return false;
   return left.models.every((entry, index) => {
@@ -171,6 +258,8 @@ export function sameModelCatalog(
       candidate.hidden === entry.hidden &&
       candidate.isDefault === entry.isDefault &&
       candidate.defaultReasoningEffort === entry.defaultReasoningEffort &&
+      candidate.contextWindowTokens === entry.contextWindowTokens &&
+      candidate.outputReserveTokens === entry.outputReserveTokens &&
       candidate.supportedReasoningEfforts.length ===
         entry.supportedReasoningEfforts.length &&
       candidate.supportedReasoningEfforts.every(

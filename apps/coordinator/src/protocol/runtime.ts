@@ -1,4 +1,5 @@
 import {
+  listOpenAIResponseModels,
   createOpenAIResponsesProtocol,
   type ProtocolEventV1,
   type ProtocolFetch,
@@ -37,6 +38,8 @@ export interface CoordinatorProtocolModelCapabilities {
   contextWindowTokens: number;
   outputReserveTokens: number;
 }
+
+const MODEL_LIST_TIMEOUT_MS = 10_000;
 
 export interface ProtocolToolExecution {
   execute(call: ProtocolToolCallEventV1): Promise<ProtocolToolResultV1>;
@@ -278,13 +281,42 @@ export class CoordinatorProtocolRuntime {
 
   resolveModelCapabilities(
     model: string,
-  ): CoordinatorProtocolModelCapabilities {
-    const { contextWindowTokens, outputReserveTokens } =
-      resolveProtocolModelCapabilities(
-        this.env.OWNERFLOW_MODEL_CAPABILITIES,
-        model,
-      );
-    return { contextWindowTokens, outputReserveTokens };
+  ): CoordinatorProtocolModelCapabilities | undefined {
+    const capability = resolveProtocolModelCapabilities(
+      this.env.OWNERFLOW_MODEL_CAPABILITIES,
+      model,
+    );
+    if (!capability) return undefined;
+    return {
+      contextWindowTokens: capability.contextWindowTokens,
+      outputReserveTokens: capability.outputReserveTokens,
+    };
+  }
+
+  async listModels(): Promise<string[]> {
+    this.assertConfigured();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), MODEL_LIST_TIMEOUT_MS);
+    const fetcher: ProtocolFetch = (input, init) => {
+      const baseFetch = this.fetch ?? globalThis.fetch.bind(globalThis);
+      return baseFetch(input, { ...init, signal: controller.signal });
+    };
+    try {
+      return await listOpenAIResponseModels({
+        apiKey: this.apiKey!,
+        ...(this.env.OPENAI_BASE_URL?.trim()
+          ? { baseUrl: this.env.OPENAI_BASE_URL.trim() }
+          : {}),
+        fetch: fetcher,
+      });
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new ProtocolConfigurationError("Model list request timed out");
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private protocol(model: string): ProtocolV1 {
