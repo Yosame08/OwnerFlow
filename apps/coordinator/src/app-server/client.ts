@@ -785,17 +785,19 @@ export class AppServerClient {
       return;
     }
 
-    this.stdoutBuffer += chunk;
-
-    let newlineIndex = this.stdoutBuffer.indexOf("\n");
-    while (newlineIndex !== -1) {
-      if (this.closed) {
-        break;
+    let start = 0;
+    while (!this.closed) {
+      const newlineIndex = chunk.indexOf("\n", start);
+      if (newlineIndex === -1) {
+        this.stdoutBuffer += chunk.slice(start);
+        return;
       }
 
-      const line = this.stdoutBuffer.slice(0, newlineIndex).trim();
-      this.stdoutBuffer = this.stdoutBuffer.slice(newlineIndex + 1);
-      newlineIndex = this.stdoutBuffer.indexOf("\n");
+      const line = (
+        this.stdoutBuffer + chunk.slice(start, newlineIndex)
+      ).trim();
+      this.stdoutBuffer = "";
+      start = newlineIndex + 1;
 
       if (!line) {
         continue;
