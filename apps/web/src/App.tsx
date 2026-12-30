@@ -465,7 +465,6 @@ interface TimelinePageRequestContext {
   minimumRevision: number;
   controller: AbortController;
   events: CoordinatorEvent[];
-  pinnedActionIds: string[];
 }
 
 interface AsyncChoiceUiState extends AsyncChoiceQuestionViewState {
@@ -502,6 +501,15 @@ function eventMatchesConversationScope(
   );
 }
 
+function isTerminalApprovalEvent(event: CoordinatorEvent): boolean {
+  return (
+    (event.type === "action.resolved" && Boolean(event.actionId)) ||
+    (event.type === "action.changed" &&
+      event.item?.kind === "action" &&
+      !isPendingTimelineAction(event.item))
+  );
+}
+
 function eventRelevantToTimelineScope(
   event: CoordinatorEvent,
   scope: TimelineScope,
@@ -515,70 +523,6 @@ function eventRelevantToTimelineScope(
         event.project?.id === scope.projectId
     : event.type === "temporarySession.upserted" &&
         event.session?.id === scope.sessionId;
-}
-
-function timelineSnapshotConversation(
-  event: CoordinatorEvent,
-  scope: TimelineScope,
-): Conversation | undefined {
-  if (
-    scope.projectId &&
-    (event.type === "project.upserted" ||
-      event.type === "workgroup.turnSettled") &&
-    event.project?.id === scope.projectId
-  ) {
-    return event.project.conversations.find(
-      (conversation) => conversation.id === scope.conversationId,
-    );
-  }
-  if (
-    scope.sessionId &&
-    event.type === "temporarySession.upserted" &&
-    event.session?.id === scope.sessionId &&
-    event.session.conversation.id === scope.conversationId
-  ) {
-    return event.session.conversation;
-  }
-  return undefined;
-}
-
-function timelineActionIdsFromEvent(
-  event: CoordinatorEvent,
-  scope: TimelineScope,
-): string[] {
-  if (!eventMatchesConversationScope(event, scope)) {
-    const conversation = timelineSnapshotConversation(event, scope);
-    return (conversation?.timelineItems ?? conversation?.messages ?? [])
-      .filter(isPendingTimelineAction)
-      .map((item) => item.id);
-  }
-  const ids: string[] = [];
-  if (event.type === "action.resolved" && event.actionId) {
-    ids.push(event.actionId);
-  }
-  if (event.item?.kind === "action") {
-    ids.push(event.item.id);
-  }
-  for (const item of event.items ?? []) {
-    if (item.kind === "action") {
-      ids.push(item.id);
-    }
-  }
-  return ids;
-}
-
-function pendingTimelineActionIds(
-  state: BrowserState | null,
-  scope: TimelineScope,
-): string[] {
-  const conversation = state
-    ? findTimelineConversation(state, scope)
-    : undefined;
-  return conversation
-    ? (conversation.timelineItems ?? conversation.messages)
-        .filter(isPendingTimelineAction)
-        .map((item) => item.id)
-    : [];
 }
 
 function findTimelineConversation(
@@ -832,19 +776,16 @@ function installTimelinePage(
   state: BrowserState,
   scope: TimelineScope,
   pageItems: TimelineItem[],
-  pinnedActionIds: readonly string[] = [],
 ): BrowserState {
   const conversation = findTimelineConversation(state, scope);
   if (!conversation) {
     return state;
   }
   const currentItems = conversation.timelineItems ?? conversation.messages;
-  const preservedActions = new Set(pinnedActionIds);
   const seenIds = new Set<string>();
   const nextItems: TimelineItem[] = [];
   for (const item of [
     ...pageItems,
-    ...currentItems.filter((entry) => preservedActions.has(entry.id)),
     ...currentItems.filter(isPinnedTimelineItem),
     ...currentItems.filter(isUnavailableApproval),
   ]) {
@@ -885,7 +826,9 @@ function preserveLoadedTimelinePages(
     }
     const snapshotItems = (
       nextConversation.timelineItems ?? nextConversation.messages
-    ).filter((item) => isPinnedTimelineItem(item) || item.kind === "action");
+    ).filter(
+      (item) => isPinnedTimelineItem(item) || isUnavailableApproval(item),
+    );
     const snapshotIds = new Set(snapshotItems.map((item) => item.id));
     const history = (
       previousConversation.timelineItems ?? previousConversation.messages
@@ -908,7 +851,6 @@ function invalidateTimelinePage(
     page: undefined,
     itemIds: [],
     anchor: undefined,
-    pinnedActionIds: [],
     loading: false,
     requestedPage: undefined,
     requestedAnchor: undefined,
@@ -964,34 +906,6 @@ function applyPagedCoordinatorEvent(
       event.type === "temporarySession.upserted")
   ) {
     return preserveLoadedTimelinePages(state, next, pageStates, event);
-  }
-  return next;
-}
-
-function preservePinnedActionsInPages(
-  pageStates: Record<string, StoredTimelinePageState>,
-  event: CoordinatorEvent,
-): Record<string, StoredTimelinePageState> {
-  let next = pageStates;
-  for (const [key, pageState] of Object.entries(pageStates)) {
-    if (!pageState.page) {
-      continue;
-    }
-    const actionIds = timelineActionIdsFromEvent(event, pageState.scope);
-    if (actionIds.length === 0) {
-      continue;
-    }
-    const pinnedActionIds = new Set(pageState.pinnedActionIds ?? []);
-    for (const id of actionIds) {
-      pinnedActionIds.add(id);
-    }
-    if (pinnedActionIds.size === (pageState.pinnedActionIds ?? []).length) {
-      continue;
-    }
-    next = {
-      ...next,
-      [key]: { ...pageState, pinnedActionIds: [...pinnedActionIds] },
-    };
   }
   return next;
 }
@@ -1261,6 +1175,7 @@ function App({ demoMode = false }: AppProps) {
     new Map<string, TimelinePageRequestContext>(),
   );
   const timelineHistoryRevisionByKeyRef = useRef(new Map<string, number>());
+  const timelineApprovalRevisionByKeyRef = useRef(new Map<string, number>());
   const activeTimelineKeyRef = useRef<string | null>(null);
   const activeTimelineScopeRef = useRef<TimelineScope | null>(null);
   const timelinePageLoaderRef = useRef<
@@ -1612,7 +1527,7 @@ function App({ demoMode = false }: AppProps) {
         snapshotRetryAttempt = 0;
         clearSnapshotRetry();
         const selectedKeyAtSnapshot = activeTimelineKeyRef.current;
-        let pageStatesForSnapshot = reconnectTimelineRefreshPending
+        const pageStatesForSnapshot = reconnectTimelineRefreshPending
           ? Object.fromEntries(
               Object.entries(timelinePagesRef.current).filter(
                 ([key]) => key === selectedKeyAtSnapshot,
@@ -1652,17 +1567,6 @@ function App({ demoMode = false }: AppProps) {
             trackActiveWorkgroups(nextState, workgroupNotificationRuns.current);
           }
           queueWorkgroupSettlement(event);
-          const pageStates = preservePinnedActionsInPages(
-            pageStatesForSnapshot,
-            event,
-          );
-          if (pageStates !== pageStatesForSnapshot) {
-            pageStatesForSnapshot = pageStates;
-            timelinePagesRef.current = reconnectTimelineRefreshPending
-              ? { ...timelinePagesRef.current, ...pageStates }
-              : pageStates;
-            setTimelinePagesByKey(timelinePagesRef.current);
-          }
         }
         bufferedEvents = bufferedEvents.filter(
           (entry) => entry.generation !== generation,
@@ -1731,6 +1635,7 @@ function App({ demoMode = false }: AppProps) {
         reconnectTimelineRefreshPending ||= isReconnect;
         if (isReconnect) {
           timelineHistoryRevisionByKeyRef.current.clear();
+          timelineApprovalRevisionByKeyRef.current.clear();
           setCoordinatorReconnectVersion((current) => current + 1);
         }
         previousStreamGeneration = nextGeneration;
@@ -1761,7 +1666,8 @@ function App({ demoMode = false }: AppProps) {
           return;
         }
         if (
-          event.type === "conversation.historyReplaced" &&
+          (event.type === "conversation.historyReplaced" ||
+            isTerminalApprovalEvent(event)) &&
           event.conversationId
         ) {
           const scope = event.projectId
@@ -1777,12 +1683,13 @@ function App({ demoMode = false }: AppProps) {
               : undefined;
           if (scope) {
             const key = timelineScopeKey(scope);
-            timelineHistoryRevisionByKeyRef.current.set(
+            const revisions =
+              event.type === "conversation.historyReplaced"
+                ? timelineHistoryRevisionByKeyRef.current
+                : timelineApprovalRevisionByKeyRef.current;
+            revisions.set(
               key,
-              Math.max(
-                timelineHistoryRevisionByKeyRef.current.get(key) ?? 0,
-                event.revision,
-              ),
+              Math.max(revisions.get(key) ?? 0, event.revision),
             );
           }
         }
@@ -1795,7 +1702,7 @@ function App({ demoMode = false }: AppProps) {
           }
         }
         const pageStates = invalidateInactiveHistoryPage(
-          preservePinnedActionsInPages(timelinePagesRef.current, event),
+          timelinePagesRef.current,
           event,
           activeTimelineKeyRef.current,
         );
@@ -1825,7 +1732,11 @@ function App({ demoMode = false }: AppProps) {
               coordinatorStateRef.current,
               event,
               activeMessageScope,
-            )),
+            ) ||
+            (isTerminalApprovalEvent(event) &&
+              eventMatchesConversationScope(event, activeMessageScope) &&
+              !timelinePageRequestsRef.current.has(activeMessageKey) &&
+              timelinePagesRef.current[activeMessageKey]?.page !== undefined)),
         );
 
         queueWorkgroupSettlement(event);
@@ -2514,12 +2425,6 @@ function App({ demoMode = false }: AppProps) {
         controller,
         // A page snapshot may predate the SSE event that prompted the refresh.
         events: trigger ? [trigger] : [],
-        pinnedActionIds: [
-          ...new Set([
-            ...(timelinePagesRef.current[key]?.pinnedActionIds ?? []),
-            ...pendingTimelineActionIds(coordinatorStateRef.current, scope),
-          ]),
-        ],
       };
       timelinePageRequestsRef.current.set(key, requestContext);
       const existingPageState = timelinePagesRef.current[key];
@@ -2529,7 +2434,6 @@ function App({ demoMode = false }: AppProps) {
         pageIndex: existingPageState?.pageIndex ?? 0,
         itemIds: existingPageState?.itemIds ?? [],
         anchor: existingPageState?.anchor,
-        pinnedActionIds: requestContext.pinnedActionIds,
         loading: true,
         requestedPage: requestedPageIndex,
         requestedAnchor: anchor,
@@ -2565,32 +2469,32 @@ function App({ demoMode = false }: AppProps) {
           const bufferedEvents = requestContext.events
             .slice()
             .sort((left, right) => left.revision - right.revision);
-          const minimumRevision = Math.max(
+          const historyMinimumRevision = Math.max(
             requestContext.minimumRevision,
             timelineHistoryRevisionByKeyRef.current.get(key) ?? 0,
           );
-          if (page.revision < minimumRevision) {
+          const approvalMinimumRevision =
+            timelineApprovalRevisionByKeyRef.current.get(key) ?? 0;
+          if (page.revision < historyMinimumRevision) {
             timelinePageRequestsRef.current.delete(key);
             timelinePageLoaderRef.current?.(scope, requestedPageIndex);
+            return;
+          }
+          if (page.revision < approvalMinimumRevision) {
+            timelinePageRequestsRef.current.delete(key);
+            timelinePageLoaderRef.current?.(scope, requestedPageIndex, anchor);
             return;
           }
           const verificationStartRevision =
             revertVerificationByScopeRef.current[key];
           if (
             verificationStartRevision !== undefined &&
-            minimumRevision > verificationStartRevision &&
-            page.revision >= minimumRevision
+            historyMinimumRevision > verificationStartRevision &&
+            page.revision >= historyMinimumRevision
           ) {
             updateRevertVerification(key);
           }
 
-          const pinnedActionIds = new Set(requestContext.pinnedActionIds);
-          for (const event of bufferedEvents) {
-            for (const id of timelineActionIdsFromEvent(event, scope)) {
-              pinnedActionIds.add(id);
-            }
-          }
-          const pinnedActionIdList = [...pinnedActionIds];
           const logicalPageIndex = hasAnchor
             ? Math.min(requestedPageIndex, page.pageCount - 1)
             : page.page;
@@ -2602,7 +2506,6 @@ function App({ demoMode = false }: AppProps) {
               pageIndex: logicalPageIndex,
               itemIds: page.items.map((item) => item.id),
               anchor,
-              pinnedActionIds: pinnedActionIdList,
               loading: false,
             },
           };
@@ -2625,7 +2528,6 @@ function App({ demoMode = false }: AppProps) {
               latestState,
               scope,
               page.items,
-              pinnedActionIdList,
             );
             pageProjection = { ...pageProjection, revision: page.revision };
             for (const event of bufferedEvents) {
@@ -2660,7 +2562,6 @@ function App({ demoMode = false }: AppProps) {
             pageIndex: logicalPageIndex,
             itemIds: page.items.map((item) => item.id),
             anchor,
-            pinnedActionIds: pinnedActionIdList,
             loading: false,
           };
           timelinePagesRef.current = {
@@ -2698,9 +2599,6 @@ function App({ demoMode = false }: AppProps) {
             pageIndex: existingPageState?.pageIndex ?? 0,
             itemIds: existingPageState?.itemIds ?? [],
             anchor: existingPageState?.anchor,
-            pinnedActionIds:
-              existingPageState?.pinnedActionIds ??
-              requestContext.pinnedActionIds,
             loading: false,
             requestedPage: requestedPageIndex,
             requestedAnchor: anchor,

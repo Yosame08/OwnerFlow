@@ -347,17 +347,18 @@ describe("TimelineList pagination", () => {
     expect(timeline.scrollTop).toBe(0);
   });
 
-  test("uses only page history rows for the newer anchor when a pinned action resolved", async () => {
+  test("keeps a resolved action in history and anchors the newer page at the last message", async () => {
     const user = userEvent.setup();
     const olderMessage = messages(1)[0]!;
     const resolvedAction: CommandApprovalAction = {
       ...commandApproval(),
       status: "resolved",
     };
+    const newestMessage = messages(1, 1)[0]!;
     const requestPage = vi.fn();
     render(
       <TimelineList
-        items={[olderMessage, resolvedAction]}
+        items={[olderMessage, resolvedAction, newestMessage]}
         onRespondAction={async () => {}}
         serverPagingEnabled
         serverPage={{
@@ -365,11 +366,10 @@ describe("TimelineList pagination", () => {
             revision: 1,
             page: 0,
             pageCount: 2,
-            items: [olderMessage],
+            items: [olderMessage, resolvedAction, newestMessage],
           },
           pageIndex: 1,
-          itemIds: [olderMessage.id],
-          pinnedActionIds: [resolvedAction.id],
+          itemIds: [olderMessage.id, resolvedAction.id, newestMessage.id],
           loading: false,
         }}
         onRequestServerPage={requestPage}
@@ -379,8 +379,37 @@ describe("TimelineList pagination", () => {
     expect(screen.getByText("Resolved")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Newer messages" }));
     expect(requestPage).toHaveBeenCalledWith(0, {
-      afterItemId: olderMessage.id,
+      afterItemId: newestMessage.id,
     });
+  });
+
+  test("does not show a terminal approval when the selected page has no row for it", () => {
+    const message = messages(1)[0]!;
+    const resolvedAction: CommandApprovalAction = {
+      ...commandApproval(),
+      status: "resolved",
+    };
+
+    render(
+      <TimelineList
+        items={[message, resolvedAction]}
+        onRespondAction={async () => {}}
+        serverPagingEnabled
+        serverPage={{
+          page: {
+            revision: 1,
+            page: 0,
+            pageCount: 2,
+            items: [message],
+          },
+          pageIndex: 1,
+          itemIds: [message.id],
+          loading: false,
+        }}
+      />,
+    );
+
+    expect(screen.queryByText("Resolved")).not.toBeInTheDocument();
   });
 
   test("keeps the same pending action in the dock during first-page loading", () => {
@@ -426,7 +455,6 @@ describe("TimelineList pagination", () => {
           },
           pageIndex: 0,
           itemIds: [message.id],
-          pinnedActionIds: [action.id],
           loading: false,
         }}
       />,

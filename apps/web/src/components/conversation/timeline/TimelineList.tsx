@@ -675,17 +675,6 @@ export function TimelineList({
           .map((id) => historyItems.find((item) => item.id === id))
           .filter((item): item is TimelineItem => item !== undefined)
     : [];
-  const visibleHistoryIds = new Set(
-    serverVisibleHistoryItems.map((item) => item.id),
-  );
-  const serverVisiblePinnedItems = serverPage?.page
-    ? (serverPage.pinnedActionIds ?? [])
-        .map((id) => historyItems.find((item) => item.id === id))
-        .filter(
-          (item): item is TimelineItem =>
-            item !== undefined && !visibleHistoryIds.has(item.id),
-        )
-    : [];
   const visibleServerHistoryIds = new Set(
     serverVisibleHistoryItems.map((item) => item.id),
   );
@@ -696,7 +685,6 @@ export function TimelineList({
   const serverVisibleItems = [
     ...serverVisibleHistoryItems,
     ...localSendOverlayItems,
-    ...serverVisiblePinnedItems,
     ...items.filter(isUnavailableApproval),
   ];
   const visibleItems = serverPagingEnabled

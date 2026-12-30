@@ -2297,6 +2297,377 @@ describe("OwnerFlow live shell", () => {
     expect(fetchCoordinatorStateMock).toHaveBeenCalledTimes(1);
   }, 10_000);
 
+  test.each([
+    {
+      name: "command approval resolved by action event",
+      createAction: createCommandApprovalAction,
+      terminalStatus: "resolved" as const,
+    },
+    {
+      name: "MCP form approval resolved by action event",
+      createAction: createMcpFormAction,
+      terminalStatus: "resolved" as const,
+    },
+    {
+      name: "MCP form approval failed by action update",
+      createAction: createMcpFormAction,
+      terminalStatus: "failed" as const,
+    },
+  ])(
+    "does not append a terminal $name after a later page and preserves its historical row",
+    async ({ createAction, terminalStatus }) => {
+      const history = Array.from({ length: 257 }, (_, index) => ({
+        ...createOwnerMessage("Approval history " + index),
+        id: "approval-history-" + index,
+      }));
+      const action = createAction({ id: "historical-terminal-action" });
+      const resolvedAction = {
+        ...action,
+        status: terminalStatus,
+        ...(terminalStatus === "failed"
+          ? { error: "Approval transport stopped" }
+          : {}),
+      } as TimelineActionItem;
+      const conversation = createOwnerConversation({
+        timelineItems: [history[0]!, action, ...history.slice(1)],
+      });
+      const owner = createOwnerAgent({
+        status: "Running",
+        activeTurnId: "approval-history-turn",
+      });
+      const project = createLiveProjectWithOwner({ conversation, owner });
+      currentEnvelope = createEnvelope([project], project.id, 1);
+      const user = userEvent.setup();
+
+      render(<App />);
+      expect(await screen.findByText("Approval history 256")).toBeVisible();
+      const pendingCard = within(
+        screen.getByRole("region", { name: "Pending conversation actions" }),
+      ).getByRole("article", { name: action.title });
+      expect(within(pendingCard).getByText("Pending")).toBeVisible();
+      expect(
+        within(pendingCard).getByRole("button", { name: "Accept" }),
+      ).toBeEnabled();
+
+      const latestReply: Message = {
+        ...createOwnerMessage("Reply after approval"),
+        id: "reply-after-approval",
+        turnId: "reply-turn",
+      };
+      const latestPageResponse = createDeferred<ConversationTimelinePage>();
+      fetchConversationTimelineMock.mockImplementationOnce(
+        async () => latestPageResponse.promise,
+      );
+      await emitEvent({
+        revision: 2,
+        type: "turn.updated",
+        projectId: project.id,
+        conversationId: conversation.id,
+        items: [latestReply],
+        removedItemIds: [],
+      });
+      await waitFor(() =>
+        expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(2),
+      );
+
+      const pendingConversationWithReply = createOwnerConversation({
+        ...conversation,
+        messages: [...history, latestReply],
+        timelineItems: [history[0]!, action, ...history.slice(1), latestReply],
+      });
+      currentEnvelope = createEnvelope(
+        [
+          withConversation(project, pendingConversationWithReply, {
+            status: "Running",
+            activeTurnId: "reply-turn",
+          }),
+        ],
+        project.id,
+        2,
+      );
+      if (terminalStatus === "resolved") {
+        await emitEvent({
+          revision: 3,
+          type: "action.resolved",
+          projectId: project.id,
+          conversationId: conversation.id,
+          actionId: action.id,
+        });
+      } else {
+        await emitEvent({
+          revision: 3,
+          type: "action.changed",
+          projectId: project.id,
+          conversationId: conversation.id,
+          item: resolvedAction,
+        });
+      }
+
+      const terminalConversation = createOwnerConversation({
+        ...conversation,
+        messages: [...history, latestReply],
+        timelineItems: [
+          history[0]!,
+          resolvedAction,
+          ...history.slice(1),
+          latestReply,
+        ],
+      });
+      currentEnvelope = createEnvelope(
+        [
+          withConversation(project, terminalConversation, {
+            status: "Running",
+            activeTurnId: "reply-turn",
+          }),
+        ],
+        project.id,
+        3,
+      );
+
+      await act(async () => {
+        latestPageResponse.resolve({
+          revision: 2,
+          page: 0,
+          pageCount: 2,
+          items: history.slice(1),
+        });
+        await latestPageResponse.promise;
+      });
+
+      await waitFor(() =>
+        expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(3),
+      );
+      expect(await screen.findByText("Reply after approval")).toBeVisible();
+      expect(
+        screen.queryByRole("article", { name: action.title }),
+      ).not.toBeInTheDocument();
+
+      const staleOlderPageResponse = createDeferred<ConversationTimelinePage>();
+      fetchConversationTimelineMock.mockImplementationOnce(
+        async () => staleOlderPageResponse.promise,
+      );
+      await user.click(screen.getByRole("button", { name: "Older messages" }));
+      await waitFor(() =>
+        expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(4),
+      );
+      fetchConversationTimelineMock.mockResolvedValueOnce({
+        revision: 3,
+        page: 0,
+        pageCount: 2,
+        items: [history[0]!, resolvedAction, history[1]!],
+      });
+      await act(async () => {
+        staleOlderPageResponse.resolve({
+          revision: 2,
+          page: 0,
+          pageCount: 2,
+          items: [history[0]!, history[1]!],
+        });
+        await staleOlderPageResponse.promise;
+      });
+      expect(await screen.findByText("Approval history 0")).toBeVisible();
+      await waitFor(() =>
+        expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(5),
+      );
+      expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
+        {
+          conversationId: conversation.id,
+          page: 0,
+          projectId: project.id,
+          beforeItemId: "approval-history-2",
+        },
+        expect.any(AbortSignal),
+      );
+      const historicalCard = screen.getByRole("article", {
+        name: action.title,
+      });
+      expect(
+        within(historicalCard).getByText(
+          terminalStatus === "resolved" ? "Resolved" : "Failed",
+        ),
+      ).toBeVisible();
+      const before = screen.getByText("Approval history 0");
+      const after = screen.getByText("Approval history 1");
+      expect(
+        before.compareDocumentPosition(historicalCard) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        historicalCard.compareDocumentPosition(after) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+
+      currentEnvelope = createEnvelope(
+        [
+          withConversation(
+            project,
+            createOwnerConversation({
+              ...conversation,
+              messages: [],
+              timelineItems: [],
+            }),
+            { status: "Idle", activeTurnId: undefined },
+          ),
+        ],
+        project.id,
+        4,
+      );
+      fetchConversationTimelineMock.mockResolvedValueOnce({
+        revision: 4,
+        page: 0,
+        pageCount: 2,
+        items: [history[0]!, resolvedAction, history[1]!],
+      });
+      await act(async () => {
+        await streamHandlers?.onReady(2, 2);
+      });
+      await waitFor(() =>
+        expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(6),
+      );
+      const reloadedCard = screen.getByRole("article", {
+        name: action.title,
+      });
+      expect(
+        within(reloadedCard).getByText(
+          terminalStatus === "resolved" ? "Resolved" : "Failed",
+        ),
+      ).toBeVisible();
+      expect(
+        screen
+          .getByText("Approval history 0")
+          .compareDocumentPosition(reloadedCard) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        reloadedCard.compareDocumentPosition(
+          screen.getByText("Approval history 1"),
+        ) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    },
+    15_000,
+  );
+
+  test("refreshes an ended approval without a next message and keeps it in place across turns", async () => {
+    const beforeApproval = {
+      ...createOwnerMessage("Message before approval"),
+      id: "before-same-page-approval",
+    };
+    const afterApproval = {
+      ...createOwnerMessage("Message after approval"),
+      id: "after-same-page-approval",
+    };
+    const action = createCommandApprovalAction({ id: "same-page-approval" });
+    const resolvedAction = { ...action, status: "resolved" as const };
+    const conversation = createOwnerConversation({
+      timelineItems: [beforeApproval, action, afterApproval],
+    });
+    const project = createLiveProjectWithOwner({
+      conversation,
+      owner: createOwnerAgent({
+        status: "Running",
+        activeTurnId: "same-page-approval-turn",
+      }),
+    });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+
+    const terminalConversation = createOwnerConversation({
+      ...conversation,
+      messages: [beforeApproval, afterApproval],
+      timelineItems: [beforeApproval, resolvedAction, afterApproval],
+    });
+
+    render(<App />);
+    expect(await screen.findByText("Message after approval")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Accept" })).toBeEnabled();
+    currentEnvelope = createEnvelope(
+      [
+        withConversation(project, terminalConversation, {
+          status: "Running",
+          activeTurnId: "same-page-approval-turn",
+        }),
+      ],
+      project.id,
+      2,
+    );
+
+    await emitEvent({
+      revision: 2,
+      type: "action.resolved",
+      projectId: project.id,
+      conversationId: conversation.id,
+      actionId: action.id,
+    });
+    await waitFor(() =>
+      expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(2),
+    );
+    const laterMessages: Message[] = [];
+    const expectApprovalInPlace = () => {
+      const card = screen.getByRole("article", { name: action.title });
+      expect(within(card).getByText("Resolved")).toBeVisible();
+      const rows = [
+        screen.getByText(beforeApproval.body),
+        card,
+        screen.getByText(afterApproval.body),
+        ...laterMessages.map((message) => screen.getByText(message.body)),
+      ];
+      for (let i = 1; i < rows.length; i++) {
+        expect(
+          rows[i - 1]!.compareDocumentPosition(rows[i]!) &
+            Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+      }
+    };
+    expectApprovalInPlace();
+
+    for (let round = 1; round <= 3; round++) {
+      const turnId = "later-turn-" + round;
+      const revision = 2 + round;
+      const prompt = {
+        ...createUserMessage("Follow-up " + round, "sent"),
+        id: "later-user-" + round,
+        turnId,
+      };
+      const reply = {
+        ...createOwnerMessage("Latest reply " + round),
+        id: "later-reply-" + round,
+        turnId,
+      };
+      laterMessages.push(prompt, reply);
+      const updated = createOwnerConversation({
+        ...terminalConversation,
+        messages: [beforeApproval, afterApproval, ...laterMessages],
+        timelineItems: [
+          beforeApproval,
+          resolvedAction,
+          afterApproval,
+          ...laterMessages,
+        ],
+      });
+      currentEnvelope = createEnvelope(
+        [
+          withConversation(project, updated, {
+            status: "Running",
+            activeTurnId: turnId,
+          }),
+        ],
+        project.id,
+        revision,
+      );
+      await emitEvent({
+        revision,
+        type: "turn.updated",
+        projectId: project.id,
+        conversationId: conversation.id,
+        items: [prompt, reply],
+        removedItemIds: [],
+      });
+
+      expect(await screen.findByText(reply.body)).toBeVisible();
+      expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(2 + round);
+      expectApprovalInPlace();
+    }
+  }, 15_000);
+
   test("loads temporary conversation history with the session scope", async () => {
     const temporaryHistory: Message = {
       ...createOwnerMessage("Temporary page content"),
@@ -3495,6 +3866,10 @@ describe("OwnerFlow live shell", () => {
       ...createOwnerMessage("History verified after uncertain revert"),
       id: "uncertain-revert-rebuilt-message",
     };
+    const approval = createCommandApprovalAction({
+      id: "uncertain-revert-approval",
+    });
+    const resolvedApproval = { ...approval, status: "resolved" as const };
     const conversation = createOwnerConversation({
       timelineItems: [selectedMessage, oldReply],
     });
@@ -3511,7 +3886,7 @@ describe("OwnerFlow live shell", () => {
       async () => firstVerificationPage.promise,
     );
     fetchConversationTimelineMock.mockResolvedValueOnce({
-      revision: 2,
+      revision: 3,
       page: 0,
       pageCount: 1,
       items: [rebuiltMessage],
@@ -3535,26 +3910,48 @@ describe("OwnerFlow live shell", () => {
     );
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
 
+    const terminalConversation = createOwnerConversation({
+      ...conversation,
+      timelineItems: [selectedMessage, resolvedApproval, oldReply],
+    });
+    currentEnvelope = createEnvelope(
+      [{ ...project, conversations: [terminalConversation] }],
+      project.id,
+      2,
+    );
+    await emitEvent({
+      revision: 2,
+      type: "action.resolved",
+      projectId: project.id,
+      conversationId: conversation.id,
+      actionId: approval.id,
+    });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(2);
+    firstVerificationPage.resolve({
+      revision: 2,
+      page: 0,
+      pageCount: 1,
+      items: [selectedMessage, resolvedApproval, oldReply],
+    });
+    expect(await screen.findByText("Resolved")).toBeVisible();
+    expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+
     const rebuiltConversation = createOwnerConversation({
       timelineItems: [rebuiltMessage],
     });
     currentEnvelope = createEnvelope(
       [{ ...project, conversations: [rebuiltConversation] }],
       project.id,
-      2,
+      3,
     );
     await emitEvent({
-      revision: 2,
+      revision: 3,
       type: "conversation.historyReplaced",
       projectId: project.id,
       conversationId: conversation.id,
-      scopedRevision: 2,
-    });
-    firstVerificationPage.resolve({
-      revision: 1,
-      page: 0,
-      pageCount: 1,
-      items: [selectedMessage, oldReply],
+      scopedRevision: 3,
     });
 
     expect(
@@ -3640,71 +4037,83 @@ describe("OwnerFlow live shell", () => {
     expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(3);
   }, 10_000);
 
-  test("drops a stale page anchor when history is rebuilt during navigation", async () => {
-    const history: Message[] = Array.from({ length: 257 }, (_, index) => ({
-      ...createOwnerMessage("Anchor history " + index),
-      id: "anchor-history-" + index,
-    }));
-    const replacement = {
-      ...createOwnerMessage("Rebuilt anchored page"),
-      id: "rebuilt-anchor-history",
-    };
-    const conversation = createOwnerConversation({ timelineItems: history });
-    const project = createLiveProjectWithOwner({ conversation });
-    currentEnvelope = createEnvelope([project], project.id, 1);
-    fetchConversationTimelineMock.mockResolvedValueOnce({
-      revision: 1,
-      page: 0,
-      pageCount: 2,
-      items: history.slice(1),
-    });
-    const anchoredPage = createDeferred<ConversationTimelinePage>();
-    fetchConversationTimelineMock.mockImplementationOnce(
-      async () => anchoredPage.promise,
-    );
-    fetchConversationTimelineMock.mockResolvedValueOnce({
-      revision: 2,
-      page: 0,
-      pageCount: 1,
-      items: [replacement],
-    });
-    const user = userEvent.setup();
-
-    render(<App />);
-    await user.click(
-      await screen.findByRole("button", { name: "Older messages" }),
-    );
-    expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
-      {
-        conversationId: conversation.id,
+  test.each(["anchor rejected", "stale page returned"])(
+    "drops the stale page anchor when history is rebuilt during navigation (%s)",
+    async (pageResult) => {
+      const history: Message[] = Array.from({ length: 257 }, (_, index) => ({
+        ...createOwnerMessage("Anchor history " + index),
+        id: "anchor-history-" + index,
+      }));
+      const replacement = {
+        ...createOwnerMessage("Rebuilt anchored page"),
+        id: "rebuilt-anchor-history",
+      };
+      const conversation = createOwnerConversation({ timelineItems: history });
+      const project = createLiveProjectWithOwner({ conversation });
+      currentEnvelope = createEnvelope([project], project.id, 1);
+      fetchConversationTimelineMock.mockResolvedValueOnce({
+        revision: 1,
         page: 0,
-        projectId: project.id,
-        beforeItemId: "anchor-history-1",
-      },
-      expect.any(AbortSignal),
-    );
-    await emitEvent({
-      revision: 2,
-      type: "conversation.historyReplaced",
-      projectId: project.id,
-      conversationId: conversation.id,
-      scopedRevision: 5,
-    });
-    anchoredPage.reject(new Error("Timeline anchor not found"));
+        pageCount: 2,
+        items: history.slice(1),
+      });
+      const anchoredPage = createDeferred<ConversationTimelinePage>();
+      fetchConversationTimelineMock.mockImplementationOnce(
+        async () => anchoredPage.promise,
+      );
+      fetchConversationTimelineMock.mockResolvedValueOnce({
+        revision: 2,
+        page: 0,
+        pageCount: 1,
+        items: [replacement],
+      });
+      const user = userEvent.setup();
 
-    expect(
-      await screen.findByText("Rebuilt anchored page"),
-    ).toBeInTheDocument();
-    expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(3);
-    expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
-      {
-        conversationId: conversation.id,
-        page: 1,
+      render(<App />);
+      await user.click(
+        await screen.findByRole("button", { name: "Older messages" }),
+      );
+      expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
+        {
+          conversationId: conversation.id,
+          page: 0,
+          projectId: project.id,
+          beforeItemId: "anchor-history-1",
+        },
+        expect.any(AbortSignal),
+      );
+      await emitEvent({
+        revision: 2,
+        type: "conversation.historyReplaced",
         projectId: project.id,
-      },
-      expect.any(AbortSignal),
-    );
-  });
+        conversationId: conversation.id,
+        scopedRevision: 5,
+      });
+      if (pageResult === "anchor rejected") {
+        anchoredPage.reject(new Error("Timeline anchor not found"));
+      } else {
+        anchoredPage.resolve({
+          revision: 1,
+          page: 0,
+          pageCount: 2,
+          items: history.slice(0, 1),
+        });
+      }
+
+      expect(
+        await screen.findByText("Rebuilt anchored page"),
+      ).toBeInTheDocument();
+      expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(3);
+      expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
+        {
+          conversationId: conversation.id,
+          page: 1,
+          projectId: project.id,
+        },
+        expect.any(AbortSignal),
+      );
+    },
+  );
 
   test("uses the failed requested page without its stale anchor when rebuild SSE arrives later", async () => {
     const history: Message[] = Array.from({ length: 257 }, (_, index) => ({

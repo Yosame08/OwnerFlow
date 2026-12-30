@@ -44,7 +44,6 @@ export interface TimelinePageViewState {
   itemIds: string[];
   localSendOverlayIds?: string[];
   anchor?: TimelinePageAnchor;
-  pinnedActionIds?: string[];
   loading: boolean;
   requestedPage?: number;
   requestedAnchor?: TimelinePageAnchor;
