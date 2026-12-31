@@ -3,8 +3,11 @@ import { gzipSync } from "node:zlib";
 import { validateProtocolCompactionTokenLimit } from "@ownerflow/agent-protocol";
 import {
   findActivityDetail,
+  findTimelineActivity,
+  findTimelineTarget,
   projectConversationTimelinePage,
   serializeActivityDetails,
+  type ActivityScope,
 } from "./activityDetails";
 import {
   createServer,
@@ -128,6 +131,12 @@ import {
   AppServerRequestError,
   formatAppServerError,
 } from "./app-server/client";
+import {
+  mergeHistoryWithLiveItems,
+  readHistoryDetailTurns,
+  readHistoryPage,
+  TimelineHistoryCursorError,
+} from "./app-server/history";
 import { MemoryDocumentUnavailableError } from "./memory/store";
 import {
   DiagnosticsReadError,
@@ -305,13 +314,11 @@ function parseOwnerTodoProjectId(url: URL): string | undefined {
   return projectId;
 }
 
-interface ConversationTimelineQuery {
-  conversationId: string;
-  projectId?: string;
-  sessionId?: string;
+interface ConversationTimelineQuery extends ActivityScope {
   page: number;
   beforeItemId?: string;
   afterItemId?: string;
+  cursor?: string;
 }
 
 function parseConversationTimelineQuery(url: URL): ConversationTimelineQuery {
@@ -322,6 +329,7 @@ function parseConversationTimelineQuery(url: URL): ConversationTimelineQuery {
     "page",
     "beforeItemId",
     "afterItemId",
+    "cursor",
   ]);
   for (const key of url.searchParams.keys()) {
     if (!allowed.has(key)) {
@@ -352,7 +360,8 @@ function parseConversationTimelineQuery(url: URL): ConversationTimelineQuery {
   const beforeItemId =
     url.searchParams.get("beforeItemId")?.trim() || undefined;
   const afterItemId = url.searchParams.get("afterItemId")?.trim() || undefined;
-  if (beforeItemId && afterItemId) {
+  const cursor = url.searchParams.get("cursor")?.trim() || undefined;
+  if (!cursor && beforeItemId && afterItemId) {
     throw new RequestValidationError(
       "Provide at most one conversation timeline anchor",
     );
@@ -365,7 +374,62 @@ function parseConversationTimelineQuery(url: URL): ConversationTimelineQuery {
     page,
     ...(beforeItemId ? { beforeItemId } : {}),
     ...(afterItemId ? { afterItemId } : {}),
+    ...(cursor ? { cursor } : {}),
   };
+}
+
+function findHistoryTarget(
+  runtime: Coordinator,
+  scope: ActivityScope,
+  snapshot = runtime.snapshot(),
+) {
+  return findTimelineTarget(snapshot, scope, (projectId, agent) =>
+    runtime.appServerHistoryThreadId(projectId, agent),
+  );
+}
+
+async function readScopedHistory<Result>(
+  runtime: Coordinator,
+  scope: ActivityScope,
+  threadId: string,
+  read: () => Promise<Result>,
+): Promise<{
+  result: Result;
+  target: NonNullable<ReturnType<typeof findTimelineTarget>>;
+  revision: number;
+  removedItemIds: ReadonlySet<string>;
+}> {
+  let historyReplaced = false;
+  const removedItemIds = new Set<string>();
+  const unsubscribe = runtime.subscribe((event) => {
+    if (
+      event.projectId !== scope.projectId ||
+      event.sessionId !== scope.sessionId ||
+      event.conversationId !== scope.conversationId
+    ) {
+      return;
+    }
+    if (event.type === "conversation.historyReplaced") {
+      historyReplaced = true;
+    }
+    if (event.type === "turn.updated") {
+      for (const itemId of event.removedItemIds ?? [])
+        removedItemIds.add(itemId);
+    }
+    if (event.item) removedItemIds.delete(event.item.id);
+    for (const item of event.items ?? []) removedItemIds.delete(item.id);
+  });
+  try {
+    const result = await read();
+    const snapshot = runtime.snapshot();
+    const target = findHistoryTarget(runtime, scope, snapshot);
+    if (historyReplaced || target?.threadId !== threadId) {
+      throw new TimelineHistoryCursorError();
+    }
+    return { result, target, revision: snapshot.revision, removedItemIds };
+  } finally {
+    unsubscribe();
+  }
 }
 
 function parseEmptyObjectRequest(value: unknown): void {
@@ -1587,6 +1651,16 @@ export async function createCoordinatorServer(
 ): Promise<CoordinatorServerHandle> {
   const runtime = new Coordinator(options);
   const stateEtagRuntimeIdentity = randomUUID();
+  let stateRefresh: Promise<void> | undefined;
+  const refreshState = () => {
+    stateRefresh ??= (async () => {
+      await runtime.refreshGitStatuses();
+      await runtime.refreshModelCatalog();
+    })().finally(() => {
+      stateRefresh = undefined;
+    });
+    return stateRefresh;
+  };
 
   const clients = new Map<string, SseClient>();
   const terminalWebSocketServer = new WebSocketServer({ noServer: true });
@@ -1664,11 +1738,46 @@ export async function createCoordinatorServer(
             "Provide a conversation, item, and exactly one project or session",
           );
         }
-        const activity = findActivityDetail(
-          runtime.snapshot(),
-          { projectId, sessionId, conversationId },
-          itemId,
-        );
+        const scope = { projectId, sessionId, conversationId };
+        const historyCursor = url.searchParams.get("historyCursor");
+        let activity = findActivityDetail(runtime.snapshot(), scope, itemId);
+        if (!activity?.detail && historyCursor) {
+          const snapshot = await runtime.initialSnapshot();
+          const transport = findHistoryTarget(runtime, scope, snapshot)
+            ?.threadId
+            ? await runtime.historyTransport()
+            : undefined;
+          const threadId = transport
+            ? findHistoryTarget(runtime, scope)?.threadId
+            : undefined;
+          if (transport && threadId) {
+            const { result, target, removedItemIds } = await readScopedHistory(
+              runtime,
+              scope,
+              threadId,
+              () => readHistoryDetailTurns(transport, threadId, historyCursor),
+            );
+            activity =
+              findTimelineActivity(
+                target.conversation.timelineItems ?? [],
+                itemId,
+              ) ?? activity;
+            if (removedItemIds.has(itemId)) {
+              activity = undefined;
+            } else if (!activity?.detail) {
+              activity =
+                findTimelineActivity(
+                  runtime.projectHistoryItems(
+                    projectId,
+                    sessionId,
+                    conversationId,
+                    result,
+                  ),
+                  itemId,
+                ) ?? activity;
+            }
+          }
+        }
         if (!activity) {
           errorResponse(response, 404, "Activity not found");
           return;
@@ -1678,27 +1787,49 @@ export async function createCoordinatorServer(
       }
 
       if (request.method === "GET" && url.pathname === "/api/state") {
-        let recoveryFailed = false;
+        const pagedTimeline =
+          request.headers["x-ownerflow-timeline"] === "paged";
+        let snapshot;
         try {
-          await runtime.start();
-        } catch (error) {
-          if (runtime.snapshot().runtime.status !== "recovery-failed") {
-            throw error;
+          if (pagedTimeline) {
+            snapshot = await runtime.initialSnapshot();
+          } else {
+            await runtime.start();
+            snapshot = runtime.snapshot();
           }
-          recoveryFailed = true;
+        } catch (error) {
+          snapshot = runtime.snapshot();
+          if (snapshot.runtime.status !== "recovery-failed") throw error;
         }
-        recoveryFailed ||=
-          runtime.snapshot().runtime.status === "recovery-failed";
-        if (!recoveryFailed) {
-          await runtime.refreshGitStatuses();
-          await runtime.refreshModelCatalog();
+        const backgroundRefresh = pagedTimeline && runtime.supportsPagedHistory;
+        if (
+          !backgroundRefresh &&
+          snapshot.runtime.status !== "recovery-failed"
+        ) {
+          await refreshState();
+          snapshot = runtime.snapshot();
         }
-        const snapshot = runtime.snapshot();
         const state: StateEnvelope = {
           revision: snapshot.revision,
           state: snapshot,
         };
         stateResponse(response, 200, state, request, stateEtagRuntimeIdentity);
+        if (
+          backgroundRefresh &&
+          !stateRefresh &&
+          (snapshot.runtime.status === "ready" ||
+            (snapshot.runtime.status === "error" &&
+              snapshot.runtime.modelCatalog?.status === "error"))
+        ) {
+          void refreshState().catch((error: unknown) =>
+            runtime.logHttpRequestFailure(
+              requestId,
+              "GET",
+              url.pathname,
+              error,
+            ),
+          );
+        }
         return;
       }
 
@@ -1707,48 +1838,71 @@ export async function createCoordinatorServer(
         url.pathname === "/api/conversation-timeline"
       ) {
         const query = parseConversationTimelineQuery(url);
-        await runtime.start();
-        const snapshot = runtime.snapshot();
-        const project = query.projectId
-          ? snapshot.projects.find((entry) => entry.id === query.projectId)
-          : undefined;
-        const session = query.sessionId
-          ? snapshot.temporarySessions?.find(
-              (entry) => entry.id === query.sessionId,
-            )
-          : undefined;
-        const conversation = query.projectId
-          ? project?.conversations.find(
-              (entry) => entry.id === query.conversationId,
-            )
-          : session?.conversation.id === query.conversationId
-            ? session.conversation
+        let snapshot = await runtime.initialSnapshot();
+        let target = findHistoryTarget(runtime, query, snapshot);
+        const hasLegacyAnchor =
+          !query.cursor && (query.beforeItemId || query.afterItemId);
+        const transport =
+          target?.threadId && !hasLegacyAnchor
+            ? await runtime.historyTransport()
             : undefined;
-        if (!conversation) {
+        if (transport) {
+          snapshot = runtime.snapshot();
+          target = findHistoryTarget(runtime, query, snapshot);
+        }
+        if (!target) {
           errorResponse(response, 404, "Conversation not found");
           return;
         }
-
-        const selectedPage = selectTimelinePage(
-          conversation.timelineItems ?? conversation.messages,
-          query.page,
-          {
-            ...(query.beforeItemId ? { beforeItemId: query.beforeItemId } : {}),
-            ...(query.afterItemId ? { afterItemId: query.afterItemId } : {}),
-          },
-        );
-        const page: ConversationTimelinePage = {
-          revision: snapshot.revision,
-          ...selectedPage,
-        };
+        let page: ConversationTimelinePage;
+        let detailCursor: string | undefined;
+        const threadId = target.threadId;
+        if (transport && threadId) {
+          const history = await readScopedHistory(
+            runtime,
+            query,
+            threadId,
+            () =>
+              readHistoryPage({
+                transport,
+                threadId,
+                page: query.page,
+                cursor: query.cursor,
+              }),
+          );
+          const conversation = history.target.conversation;
+          page = {
+            revision: history.revision,
+            ...history.result.page,
+            items: mergeHistoryWithLiveItems(
+              runtime
+                .projectHistoryItems(
+                  query.projectId,
+                  query.sessionId,
+                  query.conversationId,
+                  history.result.turns,
+                )
+                .filter((item) => !history.removedItemIds.has(item.id)),
+              conversation.timelineItems ?? conversation.messages,
+              history.result.page.page === 0,
+            ),
+          };
+          detailCursor = history.result.detailCursor;
+        } else {
+          if (query.cursor) throw new TimelineHistoryCursorError();
+          page = {
+            revision: snapshot.revision,
+            ...selectTimelinePage(
+              target.conversation.timelineItems ?? target.conversation.messages,
+              query.page,
+              query,
+            ),
+          };
+        }
         jsonResponse(
           response,
           200,
-          projectConversationTimelinePage(page, {
-            projectId: query.projectId,
-            sessionId: query.sessionId,
-            conversationId: query.conversationId,
-          }),
+          projectConversationTimelinePage(page, query, detailCursor),
           { gzip: true },
         );
         return;
@@ -3004,6 +3158,8 @@ export async function createCoordinatorServer(
         errorResponse(response, 400, "Invalid route parameter");
       } else if (error instanceof TimelinePageAnchorNotFoundError) {
         errorResponse(response, 409, "Timeline anchor not found", message);
+      } else if (error instanceof TimelineHistoryCursorError) {
+        errorResponse(response, 409, message);
       } else if (error instanceof ContextTargetNotFoundError) {
         errorResponse(response, 404, "Context target not found");
       } else if (error instanceof ArtifactProjectNotFoundError) {

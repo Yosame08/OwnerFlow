@@ -149,6 +149,7 @@ import type {
 } from "@ownerflow/shared";
 import {
   AppServerClient,
+  isUnmaterializedThreadHistory,
   AppServerRequestError,
   formatAppServerError,
   formatAppServerErrorInfo,
@@ -321,6 +322,7 @@ import {
   type TerminalErrorState,
 } from "./app-server/threadSnapshot";
 import { projectTurnSnapshot } from "./app-server/turnSnapshot";
+import { normalizeSnapshotItems } from "./app-server/snapshotItems";
 import {
   findSoleThreadContext,
   findThreadContextByItemId,
@@ -488,6 +490,7 @@ const PROTOCOL_REF_FAILURE_QUEUE_ERROR =
   "Protocol session ref persistence failed; recovery is required before retrying";
 
 export interface AppServerTransport {
+  readonly supportsPagedHistory?: boolean;
   initialize(params: unknown): Promise<unknown>;
   request<T = unknown>(method: string, params: unknown): Promise<T>;
   notify(method: string, params?: unknown): Promise<void>;
@@ -819,6 +822,17 @@ export class Coordinator {
   private readonly messageAttachmentStore = new MessageAttachmentStore();
   private readonly workerNameReservations = new Set<string>();
   private bootPromise: Promise<void> | null = null;
+  private readonly initialStateReady = createDeferredPromise<void>();
+  private readonly historyTransportReady = createDeferredPromise<void>();
+  private pagedHistoryEnabled = false;
+  private historyAuthenticated = false;
+  private readonly deferredAppServerThreads = new Set<string>();
+  private readonly threadActivations = new Map<string, Promise<void>>();
+  private readonly recentThreadTurnRequests = new Map<
+    string,
+    Promise<JsonRecord | undefined>
+  >();
+  private backgroundStatusRecovery?: Promise<void>;
   private recoveryRepairPromise: Promise<void> | null = null;
   private initialMessageRepairCheckpoint = false;
   private bootstrappingPersistedProjects = false;
@@ -3858,7 +3872,7 @@ export class Coordinator {
       acquireAppServer: async (): Promise<OwnerRecoveryAppServerLease> => {
         const transport = await this.ensureAppServer();
         return {
-          resumeThread: (input) => transport.request("thread/resume", input),
+          resumeThread: (input) => this.resumeAppServerThread(transport, input),
           isCurrent: () => this.appServer === transport,
         };
       },
@@ -3882,7 +3896,9 @@ export class Coordinator {
       discardOwnerBindings: (projectId, ownerId) =>
         this.mcpBridgeController.discardOwnerBindings(projectId, ownerId),
       applyOwnerThreadSnapshot: (projectId, ownerId, thread) =>
-        this.applyThreadSnapshot(projectId, ownerId, thread, false),
+        this.applyThreadSnapshot(projectId, ownerId, thread, false, {
+          statusOnly: this.pagedHistoryEnabled,
+        }),
       hasPersistedOwnerRecoveryError: (projectId, ownerId) =>
         this.persistedState.projects
           .find((project) => project.id === projectId)
@@ -4396,15 +4412,27 @@ export class Coordinator {
       listWorkerPresets: () => this.workerPresetCatalog.list(),
       sendWorkerMessage: (workerId, request, context) =>
         this.sendWorkerMessage(workerId, request, context),
-      interruptWorker: (projectId, workerId, context) =>
-        this.workerController.interruptWorker(projectId, workerId, context),
-      closeWorker: (projectId, workerId, request, context) =>
-        this.workerController.closeWorker(
+      interruptWorker: async (projectId, workerId, context) => {
+        const target = { kind: "agent" as const, projectId, agentId: workerId };
+        if (this.isThreadDeferred(target))
+          await this.activateDeferredThread(target);
+        return this.workerController.interruptWorker(
+          projectId,
+          workerId,
+          context,
+        );
+      },
+      closeWorker: async (projectId, workerId, request, context) => {
+        const target = { kind: "agent" as const, projectId, agentId: workerId };
+        if (this.isThreadDeferred(target))
+          await this.activateDeferredThread(target);
+        return this.workerController.closeWorker(
           projectId,
           workerId,
           request,
           context,
-        ),
+        );
+      },
       notifyOwnerFromWorker: (projectId, workerId, message) =>
         this.workerController.notifyOwnerFromWorker(
           projectId,
@@ -5392,7 +5420,9 @@ export class Coordinator {
           this.emitProject(projectId);
           return;
         }
-        this.applyThreadSnapshot(projectId, workerId, thread, recoveryFailed);
+        this.applyThreadSnapshot(projectId, workerId, thread, recoveryFailed, {
+          statusOnly: this.pagedHistoryEnabled,
+        });
       },
       applyWorkerTurnSnapshot: (projectId, workerId, turn, recoveryFailed) =>
         this.applyTurnSnapshot(projectId, workerId, turn, recoveryFailed),
@@ -5481,6 +5511,8 @@ export class Coordinator {
         this.getMessageDispatchReadiness(target),
       getRetryReadiness: (target, record) =>
         this.getMessageDispatchRetryReadiness(target, record),
+      prepareQueuedMessageRetry: (target) =>
+        this.activateDeferredThread(target),
       clearTerminalErrorIfUnchanged: (record, expected) =>
         this.clearMessageDispatchTerminalError(record, expected),
       beginProjectQueueOperation: (
@@ -6619,6 +6651,13 @@ export class Coordinator {
             : "Temporary session is closing",
       };
     }
+    if (snapshot.status === "Unknown" || this.isThreadDeferred(target)) {
+      return {
+        ready: false,
+        gate: "thread-recovery",
+        message: "Target thread recovery is required before dispatch",
+      };
+    }
     if (
       target.kind === "agent" &&
       this.protocolRuntimeKind(target.projectId, target.agentId) &&
@@ -6981,25 +7020,23 @@ export class Coordinator {
           cancellation,
         ),
       resumeOwnerThread: (projectId, owner, options) =>
-        this.ownerRecoveryController.resumeOwner(
-          projectId,
-          {
-            id: owner.id,
-            recoveryError: owner.recoveryError,
-            developerContext: owner.developerContext,
-            name: owner.name,
-            prompt: owner.prompt,
-            branch: owner.branch,
-            worktreePath: owner.worktreePath,
-            threadId: owner.threadId,
-            model: owner.model,
-            runtimeKind: owner.runtimeKind,
-            protocolRef: owner.protocolRef,
-          },
-          options,
-        ),
+        this.deferredAppServerThreads.has(owner.threadId) &&
+        isProjectOpen(findProjectById(this.state.projects, projectId) ?? {})
+          ? this.activateDeferredThread({
+              kind: "agent",
+              projectId,
+              agentId: owner.id,
+            })
+          : this.ownerRecoveryController.resumeOwner(projectId, owner, options),
       resumeWorkerThread: (projectId, worker, options) =>
-        this.workerController.resumeWorker(projectId, worker, options),
+        this.deferredAppServerThreads.has(worker.threadId) &&
+        isProjectOpen(findProjectById(this.state.projects, projectId) ?? {})
+          ? this.activateDeferredThread({
+              kind: "agent",
+              projectId,
+              agentId: worker.id,
+            })
+          : this.workerController.resumeWorker(projectId, worker, options),
       canResumeRuntimeKind: (runtimeKind) =>
         this.runtimeKind !== "protocol" || runtimeKind === "protocol",
       refreshImportedProject: async (projectId) => {
@@ -7083,6 +7120,11 @@ export class Coordinator {
         project.id === input.projectId ? { ...project, open: true } : project,
       ),
     }));
+    for (const agent of input.project.agents) {
+      if (agent.threadId && agent.status !== "Recovery failed") {
+        this.deferredAppServerThreads.delete(agent.threadId);
+      }
+    }
     this.state = {
       ...this.state,
       activeProjectId: input.projectId,
@@ -7585,7 +7627,11 @@ export class Coordinator {
       acquireAppServer: async () => {
         const transport = await this.ensureAppServer();
         return {
-          request: (method, params) => transport.request(method, params),
+          statusOnly: this.pagedHistoryEnabled,
+          request: (method, params) =>
+            method === "thread/resume"
+              ? this.resumeAppServerThread(transport, params as JsonRecord)
+              : transport.request(method, params),
           isCurrent: () =>
             !this.shuttingDown &&
             !this.appServerFailed &&
@@ -7597,6 +7643,10 @@ export class Coordinator {
           throw new Error(this.appServerUnavailableMessage());
         }
       },
+      activateThread: (sessionId) =>
+        this.activateDeferredThread({ kind: "temporary-session", sessionId }),
+      isThreadDeferred: (sessionId) =>
+        this.isThreadDeferred({ kind: "temporary-session", sessionId }),
       isShuttingDown: () => this.shuttingDown,
       assertAcceptingRequests: () => this.assertRuntimeAcceptingRequests(),
       resolveTemporaryModelSettings: (model, effort) => {
@@ -7692,6 +7742,101 @@ export class Coordinator {
 
   snapshot(): BrowserState {
     return this.state;
+  }
+
+  get supportsPagedHistory(): boolean {
+    return this.pagedHistoryEnabled;
+  }
+
+  async initialSnapshot(): Promise<BrowserState> {
+    if (this.shuttingDown) return this.snapshot();
+    const startup = this.start();
+    void startup.catch(() => undefined);
+    await this.initialStateReady.promise;
+    if (!this.pagedHistoryEnabled) await startup;
+    return this.snapshot();
+  }
+
+  async historyTransport(): Promise<AppServerTransport | undefined> {
+    if (this.runtimeKind === "protocol") return undefined;
+    this.assertRuntimeAcceptingRequests();
+    const startup = this.start();
+    void startup.catch(() => undefined);
+    await this.historyTransportReady.promise;
+    if (!this.pagedHistoryEnabled) return undefined;
+    if (!this.historyAuthenticated || !this.appServer) {
+      throw new Error(this.state.runtime.detail ?? this.state.runtime.message);
+    }
+    return this.appServer;
+  }
+
+  appServerHistoryThreadId(
+    projectId: string,
+    agent: Agent,
+  ): string | undefined {
+    return this.protocolRuntimeKind(projectId, agent.id)
+      ? undefined
+      : agent.threadId;
+  }
+
+  projectHistoryItems(
+    projectId: string | undefined,
+    sessionId: string | undefined,
+    conversationId: string,
+    turns: JsonRecord[],
+  ): TimelineItem[] {
+    const project = projectId
+      ? findProjectById(this.state.projects, projectId)
+      : undefined;
+    const agent = project?.agents.find(
+      (entry) => entry.conversationId === conversationId,
+    );
+    const session = sessionId
+      ? this.findTemporarySessionById(sessionId)
+      : undefined;
+    const conversation = project
+      ? findConversation(project, conversationId)
+      : session?.conversation.id === conversationId
+        ? session.conversation
+        : undefined;
+    if (!conversation) return [];
+    const markers =
+      project && agent
+        ? this.compactionController.persistedMarkersForOwner(
+            project.id,
+            agent.id,
+          )
+        : undefined;
+
+    return turns.flatMap((turn) =>
+      normalizeSnapshotItems({
+        turn,
+        agentName: agent?.name ?? conversation.title,
+        agentKind: agent?.kind ?? "owner",
+        now: this.now,
+        pendingCompaction: false,
+        isRejectedCompactionItem: (itemId) =>
+          this.compactionController.isRejectedIdentity(
+            itemId,
+            getString(turn.id),
+          ),
+        attributeMessage: (item) => item,
+        expandMessage: (item) => this.projectMessageEcho(conversation, item),
+      }).flatMap((item) => {
+        if (item.kind !== "activity" || item.activityType !== "compaction") {
+          return [item];
+        }
+        const marker = markers?.find(
+          (entry) =>
+            entry.itemId === item.id || entry.providerItemId === item.id,
+        );
+        return marker
+          ? marker.completed
+            ? [createCompactionActivity(marker)]
+            : []
+          : [item];
+      }),
+    );
   }
 
   setMcpEndpoint(endpoint: string): void {
@@ -7973,15 +8118,7 @@ export class Coordinator {
     item: TimelineItem,
   ): TimelineItem[] {
     const session = this.findTemporarySessionById(sessionId);
-    if (!session) return [];
-    return expandUserMessageEcho({
-      item,
-      attempts: this.persistedState.userMessageAttempts ?? [],
-      queuedMessages: this.persistedState.queuedMessages ?? [],
-      outcomes: this.persistedState.userMessageOutcomes ?? [],
-      timelineItems:
-        session.conversation.timelineItems ?? session.conversation.messages,
-    }).map((entry) => this.messageWithPersistedSource(entry));
+    return session ? this.projectMessageEcho(session.conversation, item) : [];
   }
 
   private updateTemporaryConversationItem(
@@ -8065,11 +8202,20 @@ export class Coordinator {
     request: ResumeTemporarySessionRequest,
     context: RequestContext = {},
   ): Promise<ResumeTemporarySessionResponse> {
-    return this.temporarySessionController.resumeTemporarySession(
-      sessionId,
-      request,
-      context,
-    );
+    const response =
+      await this.temporarySessionController.resumeTemporarySession(
+        sessionId,
+        request,
+        context,
+      );
+    if (
+      response.accepted &&
+      response.session.open &&
+      response.session.threadId
+    ) {
+      this.deferredAppServerThreads.delete(response.session.threadId);
+    }
+    return response;
   }
 
   async sendTemporarySessionMessage(
@@ -8513,7 +8659,26 @@ export class Coordinator {
 
     if (!this.bootPromise) {
       this.bootstrapDispatchBlocked = true;
-      this.bootPromise = this.boot();
+      this.bootPromise = this.boot()
+        .catch((error: unknown) => {
+          if (
+            this.pagedHistoryEnabled &&
+            !this.shuttingDown &&
+            this.state.runtime.status === "starting"
+          ) {
+            this.setRuntime(
+              createRuntimeError(
+                "Coordinator startup failed",
+                formatAppServerError(error),
+              ),
+            );
+          }
+          throw error;
+        })
+        .finally(() => {
+          this.initialStateReady.resolve();
+          this.historyTransportReady.resolve();
+        });
     }
 
     return this.bootPromise;
@@ -8645,6 +8810,17 @@ export class Coordinator {
         entry.isCurrent,
       );
     }
+    if (this.pagedHistoryEnabled) {
+      for (const target of this.messageDispatchTargetsForCurrentState()) {
+        if (
+          this.isThreadDeferred(target) &&
+          this.getMessageDispatchTargetSnapshot(target)?.open &&
+          this.messageDispatchController.hasWorkerMessageForTarget(target)
+        ) {
+          this.dispatchWorkerNotice(target);
+        }
+      }
+    }
   }
 
   async shutdown(): Promise<void> {
@@ -8688,9 +8864,14 @@ export class Coordinator {
       } catch (error) {
         cleanupErrors.push(error);
       }
+      this.rejectPendingOwnerTurns("Coordinator shutdown");
       const results = await Promise.allSettled([
         bootPromise?.catch(() => undefined),
         this.recoveryRepairPromise?.catch(() => undefined),
+        this.backgroundStatusRecovery,
+        ...Array.from(this.threadActivations.values(), (operation) =>
+          operation.catch(() => undefined),
+        ),
         ...pendingCloseCleanup,
         this.waitForAllProjectOperations(),
         this.temporarySessionController.waitForAllOperations(),
@@ -8726,7 +8907,9 @@ export class Coordinator {
   }
 
   private async boot(): Promise<void> {
-    await this.messageAttachmentStore.cleanupDrafts();
+    if (this.runtimeKind === "protocol") {
+      await this.messageAttachmentStore.cleanupDrafts();
+    }
     let persistedState: PersistedStateV1;
     try {
       persistedState = await this.persistedStateReader();
@@ -8740,17 +8923,28 @@ export class Coordinator {
       return;
     }
 
-    if (this.runtimeKind === "app-server") {
+    const appServer =
+      this.runtimeKind === "app-server"
+        ? this.createAppServer(this.createAppServerHandlers())
+        : undefined;
+    this.appServer = appServer ?? null;
+    this.pagedHistoryEnabled = appServer?.supportsPagedHistory === true;
+    if (appServer && !this.pagedHistoryEnabled)
+      this.historyTransportReady.resolve();
+    const cleanup = async () => {
+      await this.messageAttachmentStore.cleanupDrafts();
       await migrateLegacyArtifacts(
         persistedState.projects,
         getOwnerFlowDataDir(),
         (projectId, ownerId) =>
           this.temporaryDocumentStore.ownerRoot(projectId, ownerId),
       );
+    };
+    if (appServer && !this.pagedHistoryEnabled) {
+      await cleanup();
+      await this.loadNativeModelSettingsForPersistedState(persistedState);
     }
-    if (this.shuttingDown) {
-      return;
-    }
+    if (this.shuttingDown) return;
 
     this.persistedState = persistedState;
     this.state = {
@@ -8764,14 +8958,25 @@ export class Coordinator {
           models: [],
         },
       },
-      projects: [],
+      projects: this.pagedHistoryEnabled
+        ? persistedState.projects
+            .map((project) => createLiveProjectSkeleton(project, true))
+            .map(applyInitialLiveSelection)
+        : [],
       activeProjectId: pickActiveProjectId(
         this.persistedState.projects,
         this.persistedState.activeProjectId,
       ),
       temporarySessions: (this.persistedState.temporarySessions ?? []).map(
         (session) =>
-          this.temporarySessionController.createSessionSnapshot(session),
+          this.temporarySessionController.createSessionSnapshot(
+            session,
+            this.pagedHistoryEnabled &&
+              session.open !== false &&
+              session.threadId
+              ? "Unknown"
+              : undefined,
+          ),
       ),
     };
 
@@ -8779,18 +8984,25 @@ export class Coordinator {
       return;
     }
 
-    await this.loadNativeModelSettingsForPersistedState(persistedState);
-    if (this.runtimeKind === "protocol") {
+    if (this.pagedHistoryEnabled) {
+      for (const target of this.messageDispatchTargetsForCurrentState()) {
+        const threadId = this.threadIdForTarget(target);
+        if (
+          threadId &&
+          this.getMessageDispatchTargetSnapshot(target)?.open &&
+          (target.kind === "temporary-session" ||
+            !this.protocolRuntimeKind(target.projectId, target.agentId))
+        ) {
+          this.deferredAppServerThreads.add(threadId);
+        }
+      }
+      this.initialStateReady.resolve();
+    }
+    if (!appServer) {
+      await this.loadNativeModelSettingsForPersistedState(persistedState);
       await this.bootNativeRuntime();
       return;
     }
-
-    const appServer = this.createAppServer(this.createAppServerHandlers());
-    if (this.shuttingDown) {
-      appServer.stop();
-      return;
-    }
-    this.appServer = appServer;
 
     try {
       await appServer.initialize({
@@ -8846,6 +9058,12 @@ export class Coordinator {
           visibleMessage,
         ),
       );
+      this.historyTransportReady.resolve();
+      if (this.pagedHistoryEnabled) {
+        await cleanup();
+        await this.loadNativeModelSettingsForPersistedState(persistedState);
+      }
+      if (this.shuttingDown) return;
       await this.bootstrapPersistedProjects(false);
       return;
     }
@@ -8854,12 +9072,28 @@ export class Coordinator {
     }
 
     const ready = isAccountReady(accountResponse);
+    this.historyAuthenticated = ready;
+    if (!ready && this.pagedHistoryEnabled) {
+      this.setRuntime(
+        createRuntimeError(
+          "Sign in with the normal Codex client",
+          "Codex account is not ready",
+        ),
+      );
+    }
+    this.historyTransportReady.resolve();
+    if (this.pagedHistoryEnabled) {
+      await cleanup();
+      await this.loadNativeModelSettingsForPersistedState(persistedState);
+    }
+    if (this.shuttingDown) return;
     await this.bootstrapPersistedProjects(ready);
     if (this.shuttingDown || this.appServer !== appServer) {
       return;
     }
 
     if (!ready) {
+      if (this.pagedHistoryEnabled) return;
       this.setRuntime(
         createRuntimeError(
           "Sign in with the normal Codex client",
@@ -9053,18 +9287,19 @@ export class Coordinator {
 
   private async bootstrapPersistedProjects(canResume: boolean): Promise<void> {
     this.bootstrapDispatchBlocked = true;
-    const nextProjects = this.persistedState.projects
-      .map(createLiveProjectSkeleton)
-      .map(applyInitialLiveSelection);
-
-    this.state = {
-      ...this.state,
-      projects: nextProjects,
-      activeProjectId: pickActiveProjectId(
-        nextProjects,
-        this.persistedState.activeProjectId || this.state.activeProjectId,
-      ),
-    };
+    if (!this.pagedHistoryEnabled) {
+      const nextProjects = this.persistedState.projects
+        .map((project) => createLiveProjectSkeleton(project))
+        .map(applyInitialLiveSelection);
+      this.state = {
+        ...this.state,
+        projects: nextProjects,
+        activeProjectId: pickActiveProjectId(
+          nextProjects,
+          this.persistedState.activeProjectId || this.state.activeProjectId,
+        ),
+      };
+    }
 
     this.bootstrappingPersistedProjects = true;
     this.deferredOwnerRecoveryDispatches.clear();
@@ -9093,9 +9328,11 @@ export class Coordinator {
         return;
       }
 
-      await this.projectLifecycleController.resumeOpenPersistedProjects(
-        this.persistedState.projects,
-      );
+      const readyProjects =
+        await this.projectLifecycleController.resumeOpenPersistedProjects(
+          this.persistedState.projects,
+          this.pagedHistoryEnabled,
+        );
       if (this.shuttingDown) {
         return;
       }
@@ -9103,6 +9340,7 @@ export class Coordinator {
       for (const session of this.persistedState.temporarySessions ?? []) {
         if (
           this.runtimeKind === "app-server" &&
+          !this.pagedHistoryEnabled &&
           session.open !== false &&
           session.threadId
         ) {
@@ -9131,9 +9369,37 @@ export class Coordinator {
       this.messageDispatchController.restoreQueuedMessageTimeline(
         this.messageDispatchTargetsForCurrentState(),
       );
+      let backgroundTargets: MessageDispatchTarget[] = [];
+      if (this.pagedHistoryEnabled) {
+        const readyProjectIds = new Set(
+          readyProjects.map((project) => project.id),
+        );
+        const deferred = this.messageDispatchTargetsForCurrentState().filter(
+          (target) =>
+            (target.kind === "temporary-session" ||
+              readyProjectIds.has(target.projectId)) &&
+            this.deferredAppServerThreads.has(
+              this.threadIdForTarget(target) ?? "",
+            ),
+        );
+        for (const target of deferred) {
+          if (
+            this.messageDispatchController.hasQueuedMessageForTarget(target)
+          ) {
+            await this.recoverThreadStatus(target);
+          } else {
+            backgroundTargets.push(target);
+          }
+          if (this.shuttingDown) return;
+        }
+      }
       finalizingAcceptedMessages = true;
       await this.messageDispatchController.finalizeRecoveredAcceptedQueuedMessages();
       bootstrapCompleted = true;
+      if (backgroundTargets.length) {
+        this.backgroundStatusRecovery =
+          this.recoverThreadStatuses(backgroundTargets);
+      }
     } catch (error) {
       const message = formatAppServerError(error);
       this.initialMessageRepairCheckpoint =
@@ -10035,9 +10301,272 @@ export class Coordinator {
     return this.appServer;
   }
 
+  private threadIdForTarget(target: MessageDispatchTarget): string | undefined {
+    if (target.kind === "temporary-session") {
+      return this.findTemporarySessionById(target.sessionId)?.threadId;
+    }
+    return findProjectById(this.state.projects, target.projectId)?.agents.find(
+      (agent) => agent.id === target.agentId,
+    )?.threadId;
+  }
+
+  private isThreadDeferred(target: MessageDispatchTarget): boolean {
+    const threadId = this.threadIdForTarget(target);
+    return (
+      threadId !== undefined && this.deferredAppServerThreads.has(threadId)
+    );
+  }
+
+  private recentThreadTurn(
+    transport: Pick<AppServerTransport, "request">,
+    threadId: string,
+  ): Promise<JsonRecord | undefined> {
+    const pending = this.recentThreadTurnRequests.get(threadId);
+    if (pending) return pending;
+    const operation = Promise.resolve()
+      .then(async () => {
+        this.assertRuntimeAcceptingRequests();
+        let response: JsonRecord | undefined;
+        try {
+          response = getRecord(
+            await transport.request("thread/turns/list", {
+              threadId,
+              limit: 1,
+              sortDirection: "desc",
+              itemsView: "notLoaded",
+            }),
+          );
+        } catch (error) {
+          if (isUnmaterializedThreadHistory(error, threadId)) return undefined;
+          throw error;
+        }
+        const data = getArray(response?.data);
+        const turn = getRecord(data?.[0]);
+        if (
+          !data ||
+          data.length > 1 ||
+          (data.length &&
+            (!getString(turn?.id) ||
+              (turn?.status !== "completed" &&
+                turn?.status !== "interrupted" &&
+                turn?.status !== "failed" &&
+                turn?.status !== "inProgress")))
+        ) {
+          throw new Error("thread/turns/list returned no usable status");
+        }
+        return turn;
+      })
+      .finally(() => {
+        this.recentThreadTurnRequests.delete(threadId);
+      });
+    this.recentThreadTurnRequests.set(threadId, operation);
+    return operation;
+  }
+
+  private async resumeAppServerThread(
+    transport: Pick<AppServerTransport, "request">,
+    input: JsonRecord,
+  ): Promise<unknown> {
+    if (!this.pagedHistoryEnabled)
+      return transport.request("thread/resume", input);
+    const response = getRecord(
+      await transport.request("thread/resume", {
+        ...input,
+        excludeTurns: true,
+      }),
+    );
+    const thread = getRecord(response?.thread);
+    const threadId = getString(thread?.id);
+    if (!thread || !threadId || threadId !== input.threadId) {
+      throw new Error(
+        "thread/resume returned a different or unavailable thread",
+      );
+    }
+    const active = getRecord(thread.status)?.type === "active";
+    const turn = await this.recentThreadTurn(transport, threadId);
+    if (active && turn?.status !== "inProgress") {
+      throw new Error("Could not identify the active App Server turn");
+    }
+    return { ...response, thread: { ...thread, turns: turn ? [turn] : [] } };
+  }
+
+  private async recoverThreadStatuses(
+    targets: readonly MessageDispatchTarget[],
+  ): Promise<void> {
+    for (const target of targets) {
+      if (this.shuttingDown || this.appServerFailed) return;
+      await this.recoverThreadStatus(target);
+    }
+  }
+
+  private async recoverThreadStatus(
+    target: MessageDispatchTarget,
+  ): Promise<void> {
+    const transport = this.appServer;
+    const threadId = this.threadIdForTarget(target);
+    if (!transport || !threadId || !this.deferredAppServerThreads.has(threadId))
+      return;
+    try {
+      const turn = await this.recentThreadTurn(transport, threadId);
+      const snapshot = this.getMessageDispatchTargetSnapshot(target);
+      if (
+        this.shuttingDown ||
+        this.appServer !== transport ||
+        !snapshot?.open ||
+        snapshot.closePending ||
+        this.threadIdForTarget(target) !== threadId ||
+        !this.deferredAppServerThreads.has(threadId) ||
+        this.threadActivations.has(threadId)
+      )
+        return;
+
+      if (turn?.status === "inProgress") {
+        await this.activateDeferredThread(target);
+        return;
+      }
+      if (snapshot.status !== "Unknown") return;
+      const thread = {
+        id: threadId,
+        status: { type: "idle" },
+        turns: turn ? [turn] : [],
+      };
+      if (target.kind === "temporary-session") {
+        this.temporarySessionController.applyThreadSnapshot(
+          target.sessionId,
+          thread,
+          false,
+          true,
+        );
+      } else {
+        this.applyThreadSnapshot(
+          target.projectId,
+          target.agentId,
+          thread,
+          false,
+          { statusOnly: true },
+        );
+      }
+    } catch (error) {
+      if (this.shuttingDown) return;
+      await this.log({
+        severity: "warn",
+        component: "runtime",
+        event: "thread.status.recovery.failed",
+        threadId,
+        detail: formatAppServerError(error),
+      });
+    }
+  }
+
+  private async activateDeferredThread(
+    target: MessageDispatchTarget,
+  ): Promise<void> {
+    const threadId = this.threadIdForTarget(target);
+    if (!threadId || !this.deferredAppServerThreads.has(threadId)) return;
+    const pending = this.threadActivations.get(threadId);
+    if (pending) return pending;
+    const operation = Promise.resolve()
+      .then(async () => {
+        this.assertRuntimeAcceptingRequests();
+        if (!this.historyAuthenticated || !this.appServer) {
+          throw new Error(
+            this.appServerUnavailableMessage(
+              "App Server authentication is required",
+            ),
+          );
+        }
+        const snapshot = this.getMessageDispatchTargetSnapshot(target);
+        if (
+          !snapshot?.open ||
+          snapshot.closePending ||
+          this.threadIdForTarget(target) !== threadId
+        ) {
+          throw new Error("Target thread is closing or unavailable");
+        }
+        if (target.kind === "temporary-session") {
+          const session = this.findPersistedTemporarySessionById(
+            target.sessionId,
+          );
+          if (!session) throw new Error("Temporary session not found");
+          const error =
+            await this.temporarySessionController.resumePersistedSession(
+              session,
+            );
+          if (error) throw new Error(error);
+        } else {
+          this.assertProjectLifecycleAllowsMutation(target.projectId);
+          const project = findProjectById(
+            this.state.projects,
+            target.projectId,
+          );
+          if (project?.defaultBranchError)
+            throw new Error(project.defaultBranchError);
+          const projectOperation = this.beginProjectOperation(target.projectId);
+          try {
+            const owner = this.findPersistedOwnerById(target.agentId)?.owner;
+            const worker = this.findPersistedWorkerById(target.agentId)?.worker;
+            const options = {
+              forceRecovery: true,
+              throwOnFailure: true,
+              clearRuntimeRecovery: false,
+            };
+            if (owner) {
+              await this.ownerRecoveryController.resumeOwner(
+                target.projectId,
+                owner,
+                options,
+              );
+            } else if (worker) {
+              await this.workerController.resumeWorker(
+                target.projectId,
+                worker,
+                { ...options, coldStart: true },
+              );
+            } else {
+              throw new Error("Persisted Agent not found");
+            }
+          } finally {
+            this.finishProjectOperation(projectOperation);
+          }
+        }
+        this.assertRuntimeAcceptingRequests();
+        const current = this.getMessageDispatchTargetSnapshot(target);
+        if (
+          !this.appServer ||
+          !current?.open ||
+          current.status === "Unknown" ||
+          current.status === "Recovery failed"
+        ) {
+          throw new Error(
+            current?.runtimeError ?? "Target thread recovery did not complete",
+          );
+        }
+        if (!this.bootstrapDispatchBlocked) {
+          await this.messageDispatchController.finalizePendingAcceptedMessagesForTarget(
+            target,
+          );
+        }
+        this.deferredAppServerThreads.delete(threadId);
+        if (!this.bootstrapDispatchBlocked) {
+          if (this.wakeRecoveredOwnerQueueForWorkerNotice(target)) {
+            void this.messageDispatchController.maybeDispatchNextQueuedMessage(
+              target,
+            );
+          }
+        }
+      })
+      .finally(() => {
+        this.threadActivations.delete(threadId);
+      });
+    this.threadActivations.set(threadId, operation);
+    return operation;
+  }
+
   private createWorkerTransportHost(): WorkerTransportHost {
     return {
       ensureAppServer: () => this.ensureAppServer(),
+      resumeThread: (transport, input) =>
+        this.resumeAppServerThread(transport, input),
       createBindingLease: ({ projectId, ownerId, workerId }) => {
         const lease = this.mcpBridgeController.createBindingLease({
           projectId,
@@ -10212,6 +10741,7 @@ export class Coordinator {
     turnId: string,
     cancellation: Promise<void>,
   ): Promise<void> {
+    if (this.shuttingDown) return Promise.resolve();
     const owner = findProjectById(this.state.projects, projectId)?.agents.find(
       (agent) => agent.id === ownerId,
     );
@@ -10280,6 +10810,8 @@ export class Coordinator {
     ) {
       throw new Error("Accepted message not found");
     }
+    if (this.isThreadDeferred(target))
+      await this.activateDeferredThread(target);
 
     const clientUserMessageId =
       "resend:" + sourceClientUserMessageId + ":" + randomUUID();
@@ -10382,14 +10914,16 @@ export class Coordinator {
       targetKind === "agent"
         ? (projectId ?? findProjectByAgentId(this.state.projects, targetId)?.id)
         : projectId;
-    return this.messageDispatchController.steerQueuedMessages(
-      this.resolveMessageDispatchTarget(
-        targetKind,
-        targetId,
-        resolvedProjectId,
-      ),
-      author,
+    const target = this.resolveMessageDispatchTarget(
+      targetKind,
+      targetId,
+      resolvedProjectId,
     );
+    if (this.isThreadDeferred(target)) {
+      this.assertBootstrapDispatchReady();
+      await this.activateDeferredThread(target);
+    }
+    return this.messageDispatchController.steerQueuedMessages(target, author);
   }
 
   async removeQueuedMessage(
@@ -11411,6 +11945,29 @@ export class Coordinator {
       );
     }
     try {
+      if (
+        this.pagedHistoryEnabled &&
+        persistedProject &&
+        isProjectOpen(persistedProject)
+      ) {
+        for (const target of this.messageDispatchTargetsForProject(projectId)) {
+          const threadId = this.threadIdForTarget(target);
+          if (!threadId) continue;
+          const activation = this.threadActivations.get(threadId);
+          if (activation) {
+            await activation;
+          } else if (
+            this.getMessageDispatchTargetSnapshot(target)?.status === "Unknown"
+          ) {
+            await this.recoverThreadStatus(target);
+          }
+          if (
+            this.getMessageDispatchTargetSnapshot(target)?.status === "Unknown"
+          ) {
+            throw new Error("Project thread status is unavailable");
+          }
+        }
+      }
       return await this.projectLifecycleController.closeProject(
         projectId,
         request,
@@ -12397,6 +12954,17 @@ export class Coordinator {
     request: DeleteOwnerRequest,
     context: RequestContext = {},
   ): Promise<DeleteOwnerResponse> {
+    const project = findProjectByOwnerId(this.state.projects, ownerId);
+    if (project && this.pagedHistoryEnabled) {
+      for (const agent of project.agents) {
+        if (agent.id !== ownerId && agent.parentOwnerId !== ownerId) continue;
+        await this.activateDeferredThread({
+          kind: "agent",
+          projectId: project.id,
+          agentId: agent.id,
+        });
+      }
+    }
     return this.ownerDeletionController.deleteOwner(ownerId, request, {
       requestId: context.requestId,
     });
@@ -12423,6 +12991,13 @@ export class Coordinator {
     if (project && this.protocolRuntimeKind(project.id, ownerId)) {
       throw new Error("Protocol compaction is unsupported in this MVP slice");
     }
+    if (project && this.pagedHistoryEnabled) {
+      await this.activateDeferredThread({
+        kind: "agent",
+        projectId: project.id,
+        agentId: ownerId,
+      });
+    }
     return this.compactionController.compactOwner(ownerId, request, {
       requestId: context.requestId,
     });
@@ -12447,6 +13022,13 @@ export class Coordinator {
     }
     if (this.protocolRuntimeKind(project.id, workerId)) {
       throw new Error("Protocol compaction is unsupported in this MVP slice");
+    }
+    if (this.pagedHistoryEnabled) {
+      await this.activateDeferredThread({
+        kind: "agent",
+        projectId: project.id,
+        agentId: workerId,
+      });
     }
     return this.compactionController.compactOwner(workerId, request, {
       requestId: context.requestId,
@@ -12543,10 +13125,29 @@ export class Coordinator {
     };
     this.wakeRecoveredOwnerQueueForWorkerNotice(target);
     if (this.messageDispatchController.hasWorkerMessageForTarget(target)) {
-      void this.messageDispatchController.maybeDispatchNextQueuedMessage(
+      this.dispatchWorkerNotice(target);
+    }
+  }
+
+  private dispatchWorkerNotice(target: MessageDispatchTarget): void {
+    const deferred = this.isThreadDeferred(target);
+    if (deferred && this.bootstrapDispatchBlocked) return;
+    void (async () => {
+      if (deferred) {
+        await this.activateDeferredThread(target);
+        this.wakeRecoveredOwnerQueueForWorkerNotice(target);
+      }
+      await this.messageDispatchController.maybeDispatchNextQueuedMessage(
         target,
       );
-    }
+    })().catch((error: unknown) =>
+      this.log({
+        severity: "error",
+        component: "runtime",
+        event: "worker.notice.dispatch.failed",
+        detail: formatAppServerError(error),
+      }),
+    );
   }
 
   private messageBodyForAgent(
@@ -12581,17 +13182,21 @@ export class Coordinator {
     if (!owner.threadId || request.threadId !== owner.threadId) {
       throw new Error("Owner thread changed; reload the conversation");
     }
+    const target: MessageDispatchTarget = {
+      kind: "agent",
+      projectId: project.id,
+      agentId: ownerId,
+    };
+    if (this.isThreadDeferred(target)) {
+      await this.activateDeferredThread(target);
+      return this.revertOwnerConversation(ownerId, request);
+    }
     if (owner.status !== "Idle" || owner.activeTurnId) {
       throw new Error("Conversation revert requires an idle Owner turn");
     }
     if (this.findPendingActionForOwner(ownerId)) {
       throw new Error("Resolve the pending action before reverting history");
     }
-    const target: MessageDispatchTarget = {
-      kind: "agent",
-      projectId: project.id,
-      agentId: ownerId,
-    };
     if (this.messageDispatchController.queuedMessagesForTarget(target).length) {
       throw new Error(
         "Remove or send queued messages before reverting history",
@@ -12636,27 +13241,6 @@ export class Coordinator {
     ) {
       throw new Error("Revert requires a single-message persisted attempt");
     }
-    const localMessage = (
-      conversation.timelineItems ?? conversation.messages
-    ).find(
-      (item) =>
-        item.kind === "message" &&
-        (item.id === request.clientUserMessageId ||
-          item.clientUserMessageId === request.clientUserMessageId),
-    );
-    if (
-      !localMessage ||
-      localMessage.kind !== "message" ||
-      localMessage.authorKind !== "user" ||
-      localMessage.deliveryStatus !== "sent" ||
-      !localMessage.turnId ||
-      !localMessage.itemId
-    ) {
-      throw new Error(
-        "The selected message has no authoritative provider identity",
-      );
-    }
-
     const pendingRevert = {
       threadId: owner.threadId,
       deferred: createDeferredPromise<void>(),
@@ -12687,6 +13271,35 @@ export class Coordinator {
         );
       }
       const rawTurns = (getArray(readThread.turns) ?? []).map(getRecord);
+      const outcomeTurn = rawTurns.find(
+        (turn) => turn && getString(turn.id) === outcome.turnId,
+      );
+      const projectedItems = this.pagedHistoryEnabled
+        ? this.projectHistoryItems(
+            project.id,
+            undefined,
+            conversation.id,
+            outcomeTurn ? [outcomeTurn] : [],
+          )
+        : (conversation.timelineItems ?? conversation.messages);
+      const localMessage = projectedItems.find(
+        (item) =>
+          item.kind === "message" &&
+          (item.id === request.clientUserMessageId ||
+            item.clientUserMessageId === request.clientUserMessageId),
+      );
+      if (
+        !localMessage ||
+        localMessage.kind !== "message" ||
+        localMessage.authorKind !== "user" ||
+        localMessage.deliveryStatus !== "sent" ||
+        !localMessage.turnId ||
+        !localMessage.itemId
+      ) {
+        throw new Error(
+          "The selected message has no authoritative provider identity",
+        );
+      }
       const turnIndex = rawTurns.findIndex(
         (turn) => getString(turn?.id) === localMessage.turnId,
       );
@@ -12961,6 +13574,10 @@ export class Coordinator {
       return this.messageDispatchController.persistedOutcomeResponse(
         persistedOutcome,
       );
+    }
+    if (this.isThreadDeferred(target.target)) {
+      await this.activateDeferredThread(target.target);
+      return this.sendMessage(ownerId, request, context);
     }
     if (
       owner.kind === "worker" &&
@@ -13882,6 +14499,14 @@ export class Coordinator {
     ownerId: string,
     context: RequestContext = {},
   ): Promise<InterruptOwnerResponse> {
+    const project = findProjectByOwnerId(this.state.projects, ownerId);
+    if (project && this.pagedHistoryEnabled) {
+      await this.activateDeferredThread({
+        kind: "agent",
+        projectId: project.id,
+        agentId: ownerId,
+      });
+    }
     return this.agentInterruptController.interruptAgent(ownerId, context);
   }
 
@@ -13892,6 +14517,13 @@ export class Coordinator {
     const project = findProjectByAgentId(this.state.projects, workerId);
     if (!project) {
       throw new Error("Worker not found");
+    }
+    if (this.pagedHistoryEnabled) {
+      await this.activateDeferredThread({
+        kind: "agent",
+        projectId: project.id,
+        agentId: workerId,
+      });
     }
     return this.workerController.interruptWorker(project.id, workerId, context);
   }
@@ -13904,6 +14536,13 @@ export class Coordinator {
     const project = findProjectByAgentId(this.state.projects, workerId);
     if (!project) {
       throw new Error("Worker not found");
+    }
+    if (this.pagedHistoryEnabled) {
+      await this.activateDeferredThread({
+        kind: "agent",
+        projectId: project.id,
+        agentId: workerId,
+      });
     }
     return this.workerController.closeWorker(
       project.id,
@@ -13918,6 +14557,14 @@ export class Coordinator {
     request: UpdateOwnerModelRequest,
     context: RequestContext = {},
   ): Promise<UpdateOwnerModelResponse> {
+    const project = findProjectByOwnerId(this.state.projects, ownerId);
+    if (project && this.pagedHistoryEnabled) {
+      await this.activateDeferredThread({
+        kind: "agent",
+        projectId: project.id,
+        agentId: ownerId,
+      });
+    }
     return this.ownerModelController.updateOwnerModel(ownerId, request, {
       requestId: context.requestId,
     });
@@ -14364,6 +15011,7 @@ export class Coordinator {
     recoveryFailed: boolean,
     options: {
       preserveTransientItems?: boolean;
+      statusOnly?: boolean;
       retainedTurnIds?: ReadonlySet<string>;
       retainedItemIds?: ReadonlySet<string>;
     } = {},
@@ -14429,6 +15077,7 @@ export class Coordinator {
       expandMessage: (item) =>
         this.projectAgentMessageEcho(projectId, owner.conversationId, item),
       preserveTransientItems: options.preserveTransientItems,
+      statusOnly: options.statusOnly,
     });
     let nextProject = this.markProjectTokenUsageLastKnown(
       snapshot.project,
@@ -14462,7 +15111,9 @@ export class Coordinator {
         projectId,
         () => nextProject,
       ),
-      activeProjectId: projectId,
+      activeProjectId: options.statusOnly
+        ? this.state.activeProjectId
+        : projectId,
       revision: this.nextRevision(),
     };
     this.emit({
@@ -14470,10 +15121,12 @@ export class Coordinator {
       type: "project.upserted",
       project: nextProject,
     });
-    this.emitConversationHistoryReplaced({
-      projectId,
-      conversationId: owner.conversationId,
-    });
+    if (!options.statusOnly) {
+      this.emitConversationHistoryReplaced({
+        projectId,
+        conversationId: owner.conversationId,
+      });
+    }
   }
 
   private applyTurnSnapshot(
@@ -15276,7 +15929,13 @@ export class Coordinator {
     const conversation = project
       ? findConversation(project, conversationId)
       : undefined;
-    if (!conversation) return [];
+    return conversation ? this.projectMessageEcho(conversation, item) : [];
+  }
+
+  private projectMessageEcho(
+    conversation: Conversation,
+    item: TimelineItem,
+  ): TimelineItem[] {
     return expandUserMessageEcho({
       item,
       attempts: this.persistedState.userMessageAttempts ?? [],

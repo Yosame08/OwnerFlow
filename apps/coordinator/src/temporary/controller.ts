@@ -109,6 +109,7 @@ type TemporaryAppServerMethod =
   | "thread/unsubscribe";
 
 export interface TemporaryAppServerLease {
+  statusOnly?: boolean;
   request(method: TemporaryAppServerMethod, params: unknown): Promise<unknown>;
   isCurrent(): boolean;
 }
@@ -219,6 +220,8 @@ export interface TemporarySessionControllerHost {
   ): Promise<void>;
 
   acquireAppServer(): Promise<TemporaryAppServerLease>;
+  isThreadDeferred?(sessionId: string): boolean;
+  activateThread?(sessionId: string): Promise<void>;
   assertAppServerAvailable(): void;
   isShuttingDown(): boolean;
   assertAcceptingRequests(): void;
@@ -415,8 +418,9 @@ export class TemporarySessionController {
 
   createSessionSnapshot(
     persisted: PersistedTemporarySessionV1,
+    status?: TemporarySessionStatus,
   ): TemporarySession {
-    return createTemporarySession(persisted);
+    return createTemporarySession(persisted, status);
   }
 
   getTemporarySessionById(sessionId: string): TemporarySession | undefined {
@@ -993,6 +997,7 @@ export class TemporarySessionController {
     sessionId: string,
     thread: JsonRecord,
     recoveryFailed: boolean,
+    statusOnly = false,
   ): void {
     const session = this.host.getTemporarySessionById(sessionId);
     if (!session) {
@@ -1046,7 +1051,7 @@ export class TemporarySessionController {
         status === "Error" || status === "Recovery failed" ? undefined : null,
       mergeTimelineItems: snapshotItems,
     });
-    this.host.emitTemporaryHistoryReplaced(sessionId);
+    if (!statusOnly) this.host.emitTemporaryHistoryReplaced(sessionId);
   }
 
   private applyTemporaryTurnSnapshot(
@@ -1425,7 +1430,12 @@ export class TemporarySessionController {
         status: "Idle",
         runtimeError: null,
       });
-      this.applyTemporaryThreadSnapshot(persisted.id, threadRecord, false);
+      this.applyTemporaryThreadSnapshot(
+        persisted.id,
+        threadRecord,
+        false,
+        lease.statusOnly,
+      );
       return undefined;
     } catch (error) {
       const message = formatAppServerError(error);
@@ -1572,9 +1582,12 @@ export class TemporarySessionController {
       throw new Error("Temporary session operation is already in progress");
     }
     if (session.open) {
+      if (this.host.isThreadDeferred?.(sessionId)) {
+        await this.host.activateThread?.(sessionId);
+      }
       const response: ResumeTemporarySessionResponse = {
         accepted: true,
-        session,
+        session: this.host.getTemporarySessionById(sessionId) ?? session,
         clientResumeTemporarySessionId: request.clientResumeTemporarySessionId,
       };
       this.resumeResults.set(request.clientResumeTemporarySessionId, {
@@ -1660,7 +1673,12 @@ export class TemporarySessionController {
             status: "Idle",
             runtimeError: null,
           });
-          this.applyTemporaryThreadSnapshot(sessionId, threadRecord, false);
+          this.applyTemporaryThreadSnapshot(
+            sessionId,
+            threadRecord,
+            false,
+            lease.statusOnly,
+          );
           const nextSession = this.host.getTemporarySessionById(sessionId);
           if (!nextSession) {
             throw new Error("Temporary session disappeared during resume");
@@ -1783,6 +1801,10 @@ export class TemporarySessionController {
         );
       }
       return this.host.queue.persistedOutcomeResponse(persistedOutcome);
+    }
+    if (this.host.isThreadDeferred?.(sessionId)) {
+      await this.host.activateThread?.(sessionId);
+      return this.sendTemporarySessionMessage(sessionId, request, context);
     }
     if (context.dispatchQueued && this.isClosePending(sessionId)) {
       if (!persistedQueued) {
@@ -2185,6 +2207,9 @@ export class TemporarySessionController {
     context: TemporarySessionRequestContext = {},
   ): Promise<InterruptTemporarySessionResponse> {
     this.host.assertAcceptingRequests();
+    if (this.host.isThreadDeferred?.(sessionId)) {
+      await this.host.activateThread?.(sessionId);
+    }
     const session = this.host.getTemporarySessionById(sessionId);
     if (!session) throw new Error("Temporary session not found");
     if (!session.activeTurnId)
@@ -2264,6 +2289,10 @@ export class TemporarySessionController {
         response,
       });
       return response;
+    }
+    if (this.host.isThreadDeferred?.(sessionId)) {
+      await this.host.activateThread?.(sessionId);
+      return this.closeTemporarySession(sessionId, request, context);
     }
     if (this.hasPendingAction(sessionId))
       throw new Error("Resolve the pending action before closing the session");
@@ -2403,8 +2432,14 @@ export class TemporarySessionController {
     sessionId: string,
     thread: JsonRecord,
     recoveryFailed = false,
+    statusOnly = false,
   ): void {
-    this.applyTemporaryThreadSnapshot(sessionId, thread, recoveryFailed);
+    this.applyTemporaryThreadSnapshot(
+      sessionId,
+      thread,
+      recoveryFailed,
+      statusOnly,
+    );
   }
 
   applyTurnSnapshot(

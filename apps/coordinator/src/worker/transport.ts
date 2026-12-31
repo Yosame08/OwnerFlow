@@ -22,6 +22,10 @@ interface WorkerBindingLease {
 
 export interface WorkerTransportHost {
   ensureAppServer(): Promise<WorkerThreadTransport>;
+  resumeThread?(
+    transport: WorkerThreadTransport,
+    input: JsonRecord,
+  ): Promise<unknown>;
   createBindingLease(input: {
     projectId: string;
     ownerId: string;
@@ -173,7 +177,7 @@ export async function createWorkerRecoveryTransport(
         modelContextWindow: input.modelContextWindow,
         modelAutoCompactTokenLimit: input.modelAutoCompactTokenLimit,
       });
-      const response = await appServer.request("thread/resume", {
+      const params = {
         threadId: input.threadId,
         cwd: input.cwd,
         baseInstructions: EMPTY_BASE_INSTRUCTIONS,
@@ -182,7 +186,10 @@ export async function createWorkerRecoveryTransport(
         sandbox: input.sandbox,
         runtimeWorkspaceRoots: input.runtimeWorkspaceRoots,
         ...(config ? { config } : {}),
-      });
+      };
+      const response = host.resumeThread
+        ? await host.resumeThread(appServer, params)
+        : await appServer.request("thread/resume", params);
       return parseStartedThreadResponse(response, "thread/resume");
     },
   };

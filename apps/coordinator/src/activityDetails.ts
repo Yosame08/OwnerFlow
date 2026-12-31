@@ -1,5 +1,6 @@
 import type {
   ActivityItem,
+  Agent,
   BrowserState,
   Conversation,
   CoordinatorEvent,
@@ -11,7 +12,7 @@ import type {
 } from "@ownerflow/shared";
 import { timelinePinnedItems } from "@ownerflow/shared";
 
-interface ActivityScope {
+export interface ActivityScope {
   projectId?: string;
   sessionId?: string;
   conversationId: string;
@@ -30,7 +31,11 @@ const FINAL_ACTIVITY_STATUSES = new Set([
   "cancelled-by-user",
 ]);
 
-function projectItem(item: TimelineItem, scope: ActivityScope): TimelineItem {
+function projectItem(
+  item: TimelineItem,
+  scope: ActivityScope,
+  historyCursor?: string,
+): TimelineItem {
   if (
     item.kind !== "activity" ||
     !["command", "fileChange", "mcpTool", "webSearch"].includes(
@@ -47,6 +52,7 @@ function projectItem(item: TimelineItem, scope: ActivityScope): TimelineItem {
   });
   if (scope.projectId) query.set("projectId", scope.projectId);
   if (scope.sessionId) query.set("sessionId", scope.sessionId);
+  if (historyCursor) query.set("historyCursor", historyCursor);
   const { detail: _detail, ...summary } = item;
   return { ...summary, detailUrl: "/api/activity-details?" + query.toString() };
 }
@@ -159,11 +165,48 @@ export function serializeActivityDetails(
 export function projectConversationTimelinePage(
   page: ConversationTimelinePage,
   scope: ActivityScope,
+  historyCursor?: string,
 ): ConversationTimelinePage {
   return {
     ...page,
-    items: page.items.map((item) => projectItem(item, scope)),
+    items: page.items.map((item) => projectItem(item, scope, historyCursor)),
   };
+}
+
+export function findTimelineTarget(
+  state: BrowserState,
+  scope: ActivityScope,
+  appServerThreadId?: (projectId: string, agent: Agent) => string | undefined,
+): { conversation: Conversation; threadId?: string } | undefined {
+  if (scope.sessionId) {
+    const session = state.temporarySessions?.find(
+      (entry) => entry.id === scope.sessionId,
+    );
+    if (session?.conversation.id !== scope.conversationId) return undefined;
+    return { conversation: session.conversation, threadId: session.threadId };
+  }
+  const project = state.projects.find((entry) => entry.id === scope.projectId);
+  const conversation = project?.conversations.find(
+    (entry) => entry.id === scope.conversationId,
+  );
+  if (!project || !conversation) return undefined;
+  const agent = project.agents.find(
+    (entry) => entry.conversationId === scope.conversationId,
+  );
+  return {
+    conversation,
+    threadId: agent && appServerThreadId?.(project.id, agent),
+  };
+}
+
+export function findTimelineActivity(
+  items: readonly TimelineItem[],
+  itemId: string,
+): ActivityItem | undefined {
+  return items.find(
+    (item): item is ActivityItem =>
+      item.id === itemId && item.kind === "activity",
+  );
 }
 
 export function findActivityDetail(
@@ -171,15 +214,6 @@ export function findActivityDetail(
   scope: ActivityScope,
   itemId: string,
 ): ActivityItem | undefined {
-  const conversation = scope.sessionId
-    ? state.temporarySessions?.find((session) => session.id === scope.sessionId)
-        ?.conversation
-    : state.projects
-        .find((project) => project.id === scope.projectId)
-        ?.conversations.find((entry) => entry.id === scope.conversationId);
-  if (conversation?.id !== scope.conversationId) return undefined;
-  return conversation.timelineItems?.find(
-    (item): item is ActivityItem =>
-      item.id === itemId && item.kind === "activity",
-  );
+  const target = findTimelineTarget(state, scope);
+  return findTimelineActivity(target?.conversation.timelineItems ?? [], itemId);
 }

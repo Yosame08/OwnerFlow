@@ -347,11 +347,13 @@ export class ProjectLifecycleController {
     projectId: string,
     project: PersistedProjectV1,
     options?: OwnerResumeOptions,
+    deferAppServer = false,
   ): Promise<void> {
     for (const owner of project.owners) {
       if (
+        (deferAppServer && owner.runtimeKind !== "protocol") ||
         this.host.canResumeRuntimeKind?.(owner.runtimeKind ?? "app-server") ===
-        false
+          false
       ) {
         continue;
       }
@@ -366,11 +368,13 @@ export class ProjectLifecycleController {
     projectId: string,
     project: PersistedProjectV1,
     options?: WorkerResumeOptions,
+    deferAppServer = false,
   ): Promise<void> {
     for (const worker of project.workers ?? []) {
       if (
+        (deferAppServer && worker.runtimeKind !== "protocol") ||
         this.host.canResumeRuntimeKind?.(worker.runtimeKind ?? "app-server") ===
-        false
+          false
       ) {
         continue;
       }
@@ -383,7 +387,9 @@ export class ProjectLifecycleController {
 
   async resumeOpenPersistedProjects(
     projects: readonly PersistedProjectV1[],
-  ): Promise<void> {
+    deferAppServer = false,
+  ): Promise<PersistedProjectV1[]> {
+    const readyProjects: PersistedProjectV1[] = [];
     for (const project of projects) {
       if (!isProjectOpen(project)) {
         continue;
@@ -399,20 +405,27 @@ export class ProjectLifecycleController {
         this.pendingProjectSessionResumes.add(project.id);
         continue;
       }
-      await this.resumeProjectOwners(project.id, project, {
-        forceRecovery: true,
-      });
+      readyProjects.push(project);
+      await this.resumeProjectOwners(
+        project.id,
+        project,
+        { forceRecovery: true },
+        deferAppServer,
+      );
       if (this.host.isShuttingDown()) {
-        return;
+        break;
       }
-      await this.resumeProjectWorkers(project.id, project, {
-        forceRecovery: true,
-        coldStart: true,
-      });
+      await this.resumeProjectWorkers(
+        project.id,
+        project,
+        { forceRecovery: true, coldStart: true },
+        deferAppServer,
+      );
       if (this.host.isShuttingDown()) {
-        return;
+        break;
       }
     }
+    return readyProjects;
   }
 
   async resumeSkippedProjectSessions(projectId: string): Promise<void> {
@@ -891,10 +904,17 @@ export class ProjectLifecycleController {
         return false;
       }
       const unsubscribeTask = (async () => {
-        await appServer.request("thread/unsubscribe", {
-          threadId: agent.threadId,
-        });
-        record.unsubscribedThreadIds.add(agent.threadId);
+        const response = getRecord(
+          await appServer.request("thread/unsubscribe", {
+            threadId: agent.threadId,
+          }),
+        );
+        if (
+          response?.status !== "notLoaded" &&
+          response?.status !== "notSubscribed"
+        ) {
+          record.unsubscribedThreadIds.add(agent.threadId);
+        }
       })();
       record.unsubscribeTasks.set(agent.threadId, unsubscribeTask);
       await unsubscribeTask;

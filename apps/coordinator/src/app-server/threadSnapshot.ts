@@ -50,6 +50,7 @@ export interface ThreadSnapshotInput {
   attributeMessage: (item: TimelineItem) => TimelineItem;
   expandMessage?: (item: TimelineItem) => TimelineItem[];
   preserveTransientItems?: boolean;
+  statusOnly?: boolean;
 }
 
 function projectThreadConversation(
@@ -276,11 +277,9 @@ export function projectThreadSnapshot(input: ThreadSnapshotInput): {
             : agent.runtimeError))
         : undefined;
   const conversation = findConversation(project, agent.conversationId);
-  const nextConversation = projectThreadConversation(
-    input,
-    turns,
-    conversation,
-  );
+  const nextConversation =
+    (input.statusOnly ? conversation : undefined) ??
+    projectThreadConversation(input, turns, conversation);
 
   return {
     terminalError,

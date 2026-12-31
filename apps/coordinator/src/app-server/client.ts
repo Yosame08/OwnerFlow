@@ -56,6 +56,18 @@ export class AppServerRequestError extends Error {
   }
 }
 
+export function isUnmaterializedThreadHistory(
+  error: unknown,
+  threadId: string,
+): boolean {
+  return (
+    error instanceof AppServerRequestError &&
+    error.info.appServerCode === -32600 &&
+    error.message ===
+      `thread ${threadId} is not materialized yet; thread/turns/list is unavailable before first user message`
+  );
+}
+
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null;
 }
@@ -453,6 +465,7 @@ export function getAppServerErrorInfo(
 }
 
 export class AppServerClient {
+  readonly supportsPagedHistory = true;
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly handlers: AppServerHandlers;
   private readonly traceRawProtocol: boolean;

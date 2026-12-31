@@ -218,11 +218,26 @@ export function createLiveProject(
 
 export function createLiveProjectSkeleton(
   project: PersistedProjectV1,
+  statusByHistory = false,
 ): Project {
-  const workers = (project.workers ?? []).map((worker) => createWorker(worker));
+  const statusFor = (kind: PersistedOwnerV1["runtimeKind"]) =>
+    statusByHistory && project.open !== false && kind !== "protocol"
+      ? ("Unknown" as const)
+      : undefined;
+  const workers = (project.workers ?? []).map((record) => {
+    const worker = createWorker(record);
+    return {
+      ...worker,
+      status: statusFor(record.runtimeKind) ?? worker.status,
+    };
+  });
   const agents = [
     ...project.owners.map((owner) =>
-      createOwnerAgent(owner, owner.id + "-conversation"),
+      createOwnerAgent(
+        owner,
+        owner.id + "-conversation",
+        statusFor(owner.runtimeKind),
+      ),
     ),
     ...workers.map((worker) =>
       createWorkerAgent(

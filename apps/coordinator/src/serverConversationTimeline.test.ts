@@ -162,10 +162,15 @@ function fixture() {
   return { state, project, conversation, historicalMessages };
 }
 
-async function startTimelineServer(): Promise<ReturnType<typeof fixture>> {
+async function startTimelineServer(
+  runtimeKind: "app-server" | "protocol" = "app-server",
+): Promise<ReturnType<typeof fixture>> {
   server = await createCoordinatorServer({
     host: "127.0.0.1",
     port: 0,
+    runtimeKind,
+    protocolEnv: { OPENAI_API_KEY: "synthetic-key" },
+    protocolFetch: async () => Response.json({ data: [] }),
     createAppServer: () => new TimelineTransport(),
     persistedStateReader: async () => ({ version: 1, projects: [] }),
     persistedStateWriter: async () => undefined,
@@ -177,6 +182,19 @@ async function startTimelineServer(): Promise<ReturnType<typeof fixture>> {
   vi.spyOn(server.runtime, "refreshModelCatalog").mockResolvedValue(undefined);
   return data;
 }
+
+test.each(["app-server", "protocol"] as const)(
+  "refreshes paged state for the %s runtime without paged history",
+  async (runtimeKind) => {
+    await startTimelineServer(runtimeKind);
+    const response = await requestBytes(server!.url + "/api/state", {
+      "x-ownerflow-timeline": "paged",
+    });
+    expect(response.status).toBe(200);
+    expect(server!.runtime.refreshGitStatuses).toHaveBeenCalledTimes(1);
+    expect(server!.runtime.refreshModelCatalog).toHaveBeenCalledTimes(1);
+  },
+);
 
 test("serves on-demand timeline pages and projects lightweight state and SSE", async () => {
   const { state, project } = await startTimelineServer();

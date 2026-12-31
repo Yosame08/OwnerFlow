@@ -160,6 +160,7 @@ export interface MessageDispatchControllerHost {
     target: MessageDispatchTarget,
   ): QueueTargetSnapshot | undefined;
   getDispatchReadiness(target: MessageDispatchTarget): QueueReadiness;
+  prepareQueuedMessageRetry?(target: MessageDispatchTarget): Promise<void>;
   getRetryReadiness(
     target: MessageDispatchTarget,
     record: PersistedQueuedMessageV1,
@@ -1049,8 +1050,10 @@ export class MessageDispatchController {
       for (const group of this.groupAcceptedOutcomes(pending)) {
         const first = group[0];
         if (!first || !this.isCompleteAcceptedAttempt(group)) continue;
+        const snapshot = this.host.getTargetSnapshot(target);
         if (
-          this.host.getTargetSnapshot(target)?.activeTurnId === first.turnId
+          snapshot?.status === "Unknown" ||
+          snapshot?.activeTurnId === first.turnId
         ) {
           continue;
         }
@@ -1961,6 +1964,10 @@ export class MessageDispatchController {
       );
     }
     this.host.assertAppServerAvailable(target);
+    if (this.host.prepareQueuedMessageRetry) {
+      await this.host.prepareQueuedMessageRetry(target);
+      if (this.acceptedOutcomeForClient(record.clientUserMessageId)) return;
+    }
     const readiness = this.host.getRetryReadiness(target, record);
     if (!readiness.ready) {
       throw new Error(readiness.message);
