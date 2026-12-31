@@ -10,6 +10,7 @@ import type {
   TimelineActionItem,
   TimelineItem,
   Message,
+  TimelinePageAnchor,
   UserMessageInputKind,
   WorkerApprovalRenderDiagnostic,
 } from "../../../domain";
@@ -578,7 +579,7 @@ export function TimelineList({
   serverPage?: TimelinePageViewState;
   onRequestServerPage?: (
     pageIndex: number,
-    anchor?: { beforeItemId?: string; afterItemId?: string },
+    anchor?: TimelinePageAnchor,
   ) => void;
   onOpenImageReference?: (source: string) => boolean;
   onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
@@ -639,26 +640,37 @@ export function TimelineList({
     1,
     Math.ceil(historyItems.length / TIMELINE_PAGE_SIZE),
   );
+  const cursorPage =
+    serverPagingEnabled && serverPage?.page?.hasOlder !== undefined
+      ? serverPage.page
+      : undefined;
   const serverPageCount = serverPage?.page?.pageCount ?? 1;
-  const serverPageCountEstimate = serverPage?.page
-    ? Math.ceil(
-        Math.max(
-          1,
-          (serverPageCount === 1
-            ? serverPage.page.items.length
-            : (serverPageCount - 1) * TIMELINE_PAGE_SIZE + 1) +
-            historyItems.length -
-            serverPage.page.items.length,
-        ) / TIMELINE_PAGE_SIZE,
-      )
-    : 1;
+  const serverPageCountEstimate =
+    serverPage?.page && !cursorPage
+      ? Math.ceil(
+          Math.max(
+            1,
+            (serverPageCount === 1
+              ? serverPage.page.items.length
+              : (serverPageCount - 1) * TIMELINE_PAGE_SIZE + 1) +
+              historyItems.length -
+              serverPage.page.items.length,
+          ) / TIMELINE_PAGE_SIZE,
+        )
+      : 1;
   const pageCount = serverPagingEnabled
     ? Math.max(serverPageCount, serverPageCountEstimate)
     : localPageCount;
   const currentPageIndex = Math.min(pageIndex, pageCount - 1);
   const selectedPageIndex = serverPagingEnabled
-    ? Math.min(serverPage?.pageIndex ?? 0, pageCount - 1)
+    ? (cursorPage?.page ?? Math.min(serverPage?.pageIndex ?? 0, pageCount - 1))
     : currentPageIndex;
+  const canGoOlder = cursorPage
+    ? Boolean(cursorPage.hasOlder && cursorPage.olderCursor)
+    : selectedPageIndex < pageCount - 1;
+  const canGoNewer =
+    selectedPageIndex > 0 &&
+    (!cursorPage || selectedPageIndex === 1 || Boolean(cursorPage.newerCursor));
   const navigationPageIndex = serverPagingEnabled
     ? selectedPageIndex
     : currentPageIndex;
@@ -670,11 +682,15 @@ export function TimelineList({
   const pagedItems = historyItems.slice(pageStart, pageEnd);
   const serverVisibleHistoryItems = serverPage?.page
     ? serverPage.pageIndex === 0
-      ? historyItems.slice(-TIMELINE_PAGE_SIZE)
+      ? cursorPage
+        ? historyItems
+        : historyItems.slice(-TIMELINE_PAGE_SIZE)
       : serverPage.itemIds
           .map((id) => historyItems.find((item) => item.id === id))
           .filter((item): item is TimelineItem => item !== undefined)
-    : [];
+    : historyItems.length <= TIMELINE_PAGE_SIZE
+      ? historyItems
+      : [];
   const visibleServerHistoryIds = new Set(
     serverVisibleHistoryItems.map((item) => item.id),
   );
@@ -861,6 +877,14 @@ export function TimelineList({
 
   const goToOlderPage = () => {
     if (serverPagingEnabled) {
+      if (cursorPage) {
+        if (cursorPage.olderCursor) {
+          onRequestServerPage?.(selectedPageIndex + 1, {
+            cursor: cursorPage.olderCursor,
+          });
+        }
+        return;
+      }
       const oldestItem = serverVisibleHistoryItems[0];
       onRequestServerPage?.(
         selectedPageIndex + 1,
@@ -873,6 +897,14 @@ export function TimelineList({
   };
   const goToNewerPage = () => {
     if (serverPagingEnabled) {
+      if (cursorPage) {
+        const newerPageIndex = selectedPageIndex - 1;
+        onRequestServerPage?.(
+          newerPageIndex,
+          newerPageIndex > 0 ? { cursor: cursorPage.newerCursor } : undefined,
+        );
+        return;
+      }
       const newestItem = serverVisibleHistoryItems.at(-1);
       onRequestServerPage?.(
         selectedPageIndex - 1,
@@ -941,41 +973,28 @@ export function TimelineList({
             maximumScrollTop === 0 ? 1 : element.scrollTop / maximumScrollTop;
         }}
       >
-        {serverPagingEnabled && !serverPage?.page ? (
-          <p className="timeline-pagination__status" role="status">
-            {serverPage?.loading ? "Loading conversation..." : ""}
-          </p>
-        ) : null}
-        {pageCount > 1 ? (
+        {canGoOlder || selectedPageIndex > 0 ? (
           <nav className="timeline-pagination" aria-label="Conversation pages">
             <button
               type="button"
               className="icon-button timeline-pagination__button"
               aria-label="Older messages"
               title="Older messages"
-              disabled={
-                serverPagingEnabled
-                  ? selectedPageIndex >= pageCount - 1 ||
-                    serverPage?.loading === true
-                  : currentPageIndex >= pageCount - 1
-              }
+              disabled={!canGoOlder || serverPage?.loading === true}
               onClick={goToOlderPage}
             >
               <ChevronUp size={16} aria-hidden="true" />
             </button>
             <span className="timeline-pagination__status">
-              Page {selectedPageIndex + 1} of {pageCount}
+              Page {selectedPageIndex + 1}
+              {cursorPage ? "" : ` of ${pageCount}`}
             </span>
             <button
               type="button"
               className="icon-button timeline-pagination__button"
               aria-label="Newer messages"
               title="Newer messages"
-              disabled={
-                serverPagingEnabled
-                  ? selectedPageIndex === 0 || serverPage?.loading === true
-                  : currentPageIndex === 0
-              }
+              disabled={!canGoNewer || serverPage?.loading === true}
               onClick={goToNewerPage}
             >
               <ChevronDown size={16} aria-hidden="true" />

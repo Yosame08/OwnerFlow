@@ -64,7 +64,7 @@ export function getWorkerAttention(
   project: Project,
   agent: Agent,
 ): WorkerAttention | undefined {
-  if (agent.kind !== "worker") {
+  if (agent.kind !== "worker" || agent.status === "Unknown") {
     return undefined;
   }
   const hasError =

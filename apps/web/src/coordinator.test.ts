@@ -562,6 +562,38 @@ describe("Coordinator HTTP client", () => {
     );
   });
 
+  test("sends a logical cursor page and encodes its opaque cursor", async () => {
+    const result = {
+      revision: 8,
+      page: 2,
+      pageCount: 3,
+      hasOlder: false,
+      items: [],
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => result });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      fetchConversationTimeline({
+        sessionId: "scratch",
+        conversationId: "conversation-1",
+        page: 2,
+        cursor: "older+opaque/=",
+        beforeItemId: "unused-anchor",
+      }),
+    ).resolves.toEqual(result);
+    const [requestUrl] = fetchMock.mock.calls[0]!;
+    const query = new URL(requestUrl, "http://localhost").searchParams;
+    expect(Object.fromEntries(query)).toEqual({
+      conversationId: "conversation-1",
+      page: "2",
+      sessionId: "scratch",
+      cursor: "older+opaque/=",
+    });
+  });
+
   test("preserves an API error detail in the rejected request", async () => {
     vi.stubGlobal(
       "fetch",

@@ -249,6 +249,28 @@ describe("TimelineList pagination", () => {
     expect(timeline.scrollTop).toBe(500);
   });
 
+  test("renders all rows when a cursor page exceeds the local page size", () => {
+    const items = messages(257);
+    render(
+      <TimelineList
+        items={items}
+        onRespondAction={async () => {}}
+        serverPagingEnabled
+        serverPage={{
+          page: { revision: 1, page: 0, pageCount: 1, hasOlder: false, items },
+          pageIndex: 0,
+          itemIds: items.map((item) => item.id),
+          loading: false,
+        }}
+      />,
+    );
+    expect(screen.getByText("Timeline message 0")).toBeVisible();
+    expect(screen.getByText("Timeline message 256")).toBeVisible();
+    expect(
+      screen.queryByRole("navigation", { name: "Conversation pages" }),
+    ).not.toBeInTheDocument();
+  });
+
   test("allows server pages beyond the second page", async () => {
     const user = userEvent.setup();
     const firstPageItems = messages(1, 512);

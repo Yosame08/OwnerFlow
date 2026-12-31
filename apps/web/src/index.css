@@ -638,6 +638,11 @@ p {
   background: var(--success);
 }
 
+.status-dot[data-status="Unknown"] {
+  background: transparent;
+  border: 1px solid var(--status-idle);
+}
+
 .status-dot[data-status="Error"] {
   background: var(--danger);
 }

@@ -1384,6 +1384,300 @@ beforeEach(() => {
 });
 
 describe("OwnerFlow live shell", () => {
+  test("shows cold projects, Unknown agents, and switchable history before runtime readiness", async () => {
+    const user = userEvent.setup();
+    const otherProject = createLiveProjectWithOwner({ name: "Other project" });
+    const project = createWorkgroupProject({
+      ownerStatus: "Unknown",
+      workerMembers: [
+        { id: "cold-worker", name: "Cold Worker", status: "Unknown" },
+      ],
+    });
+    const session = createTemporarySession({ status: "Unknown" });
+    currentEnvelope = createEnvelope([otherProject, project], project.id, 1, [
+      session,
+    ]);
+    const readyRuntime = currentEnvelope.state.runtime;
+    currentEnvelope.state.runtime = {
+      status: "starting",
+      message: "Checking Coordinator status",
+    };
+    const ownerHistory = createDeferred<ConversationTimelinePage>();
+    const workerHistory = createDeferred<ConversationTimelinePage>();
+    const sessionMessage = createOwnerMessage("Scratch history");
+    fetchConversationTimelineMock
+      .mockReturnValueOnce(ownerHistory.promise)
+      .mockReturnValueOnce(workerHistory.promise)
+      .mockResolvedValueOnce({
+        revision: 1,
+        page: 0,
+        pageCount: 1,
+        hasOlder: false,
+        items: [sessionMessage],
+      });
+
+    render(<App />);
+    const content = screen.getByRole("main", { name: "Content" });
+    await within(content).findByRole("heading", { name: "Backend Owner" });
+    const header = within(content.querySelector("header")!);
+    expect(header.getByText("Unknown")).toBeVisible();
+    expect(screen.getByText("Checking Coordinator status")).toBeVisible();
+    expect(screen.getByText("Loading conversation page...")).toBeVisible();
+    expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(1);
+    expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
+      {
+        conversationId: project.agents[0]!.conversationId,
+        projectId: project.id,
+        page: 0,
+      },
+      expect.any(AbortSignal),
+    );
+    const ownerSignal = fetchConversationTimelineMock.mock.calls[0]![1];
+    await user.click(
+      screen.getByRole("button", { name: /Cold Worker.*Unknown/ }),
+    );
+    expect(header.getByText("Unknown")).toBeVisible();
+    expect(ownerSignal?.aborted).toBe(true);
+
+    await act(async () => {
+      workerHistory.reject(new Error("Worker history temporarily unavailable"));
+    });
+    expect(await within(content).findByRole("alert")).toHaveTextContent(
+      "Worker history temporarily unavailable",
+    );
+    expect(
+      within(content).getByRole("button", { name: "Retry" }),
+    ).toBeEnabled();
+
+    await user.click(screen.getByRole("tab", { name: /Scratch session/ }));
+    expect(
+      within(content.querySelector("header")!).getByText("Unknown"),
+    ).toBeVisible();
+    expect(await within(content).findByText(sessionMessage.body)).toBeVisible();
+    expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
+      {
+        conversationId: session.conversation.id,
+        sessionId: session.id,
+        page: 0,
+      },
+      expect.any(AbortSignal),
+    );
+    ownerHistory.resolve({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      hasOlder: false,
+      items: [createOwnerMessage("Stale Owner page")],
+    });
+    await emitEvent({
+      revision: 2,
+      type: "runtime.changed",
+      runtime: readyRuntime,
+    });
+    await emitEvent({
+      revision: 3,
+      type: "temporarySession.upserted",
+      session: { ...session, status: "Idle" },
+    });
+    expect(
+      within(content.querySelector("header")!).getByText("Idle"),
+    ).toBeVisible();
+    expect(within(content).getByText(sessionMessage.body)).toBeVisible();
+    expect(
+      within(content).queryByText("Stale Owner page"),
+    ).not.toBeInTheDocument();
+    expect(fetchCoordinatorStateMock).toHaveBeenCalledTimes(1);
+    expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(3);
+    expect(sendMessageMock).not.toHaveBeenCalled();
+    expect(sendWorkerMessageMock).not.toHaveBeenCalled();
+    expect(resumeTemporarySessionMock).not.toHaveBeenCalled();
+  });
+
+  test("navigates cursor pages, retries a failed cursor, and returns to the latest page", async () => {
+    const user = userEvent.setup();
+    const project = createLiveProjectWithOwner();
+    currentEnvelope = createEnvelope([project], project.id);
+    const latestPage = {
+      revision: 1,
+      page: 0,
+      pageCount: 2,
+      hasOlder: true,
+      olderCursor: "older-1",
+      items: [createOwnerMessage("Latest cursor page")],
+    };
+    const olderPage = {
+      revision: 1,
+      page: 1,
+      pageCount: 3,
+      hasOlder: true,
+      olderCursor: "older-2",
+      items: [createOwnerMessage("First older cursor page")],
+    };
+    fetchConversationTimelineMock
+      .mockResolvedValueOnce(latestPage)
+      .mockRejectedValueOnce(new Error("Cursor history unavailable"))
+      .mockResolvedValueOnce(olderPage)
+      .mockResolvedValueOnce({
+        revision: 1,
+        page: 2,
+        pageCount: 3,
+        hasOlder: false,
+        newerCursor: "newer-1",
+        items: [createOwnerMessage("Oldest cursor page")],
+      })
+      .mockResolvedValueOnce(olderPage)
+      .mockResolvedValueOnce(latestPage);
+
+    render(<App />);
+    expect(await screen.findByText("Page 1")).toBeVisible();
+    expect(screen.queryByText(/Page 1 of/)).not.toBeInTheDocument();
+    const older = screen.getByRole("button", { name: "Older messages" });
+    const newer = screen.getByRole("button", { name: "Newer messages" });
+    expect(newer).toBeDisabled();
+
+    await user.click(older);
+    expect(await screen.findByText("Cursor history unavailable")).toBeVisible();
+    expect(screen.getByText("Latest cursor page")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Page 2")).toBeVisible();
+    await user.click(older);
+    expect(await screen.findByText("Page 3")).toBeVisible();
+    expect(screen.getByText("Oldest cursor page")).toBeVisible();
+    expect(older).toBeDisabled();
+
+    await user.click(newer);
+    expect(await screen.findByText("First older cursor page")).toBeVisible();
+    await user.click(newer);
+    expect(await screen.findByText("Latest cursor page")).toBeVisible();
+    expect(newer).toBeDisabled();
+    const scope = {
+      projectId: project.id,
+      conversationId: project.conversations[0]!.id,
+    };
+    expect(
+      fetchConversationTimelineMock.mock.calls.map(([request]) => request),
+    ).toEqual([
+      { ...scope, page: 0 },
+      { ...scope, page: 1, cursor: "older-1" },
+      { ...scope, page: 1, cursor: "older-1" },
+      { ...scope, page: 2, cursor: "older-2" },
+      { ...scope, page: 1, cursor: "newer-1" },
+      { ...scope, page: 0 },
+    ]);
+  });
+
+  test("keeps streamed activity visible while cursor history is pending", async () => {
+    const project = createLiveProjectWithOwner();
+    const conversation = project.conversations[0]!;
+    currentEnvelope = createEnvelope([project], project.id);
+    const historyResponse = createDeferred<ConversationTimelinePage>();
+    fetchConversationTimelineMock.mockReturnValueOnce(historyResponse.promise);
+    const scope = { projectId: project.id, conversationId: conversation.id };
+
+    render(<App />);
+    expect(
+      await screen.findByText("Loading conversation page..."),
+    ).toBeVisible();
+    const activity: TimelineItem = {
+      kind: "activity",
+      id: "live-cursor-activity",
+      activityType: "other",
+      title: "Live activity while history loads",
+    };
+    await emitEvent({
+      revision: 2,
+      type: "timeline.upserted",
+      ...scope,
+      item: activity,
+    });
+    expect(screen.getByText(activity.title)).toBeVisible();
+    await emitEvent({ revision: 3, type: "project.upserted", project });
+    expect(screen.getByText(activity.title)).toBeVisible();
+
+    const historyMessage = createOwnerMessage("Loaded cursor history");
+    historyResponse.resolve({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      hasOlder: false,
+      items: [historyMessage],
+    });
+    expect(await screen.findByText(historyMessage.body)).toBeVisible();
+    expect(screen.getAllByText(activity.title)).toHaveLength(1);
+    expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(1);
+  });
+
+  test.each(["history replacement", "reconnect"] as const)(
+    "discards an in-flight cursor after %s",
+    async (change) => {
+      const user = userEvent.setup();
+      const project = createLiveProjectWithOwner();
+      const scope = {
+        projectId: project.id,
+        conversationId: project.conversations[0]!.id,
+      };
+      currentEnvelope = createEnvelope([project], project.id, 1);
+      const pendingPage = createDeferred<ConversationTimelinePage>();
+      const refreshedMessage = createOwnerMessage("Refreshed latest page");
+      fetchConversationTimelineMock
+        .mockResolvedValueOnce({
+          revision: 1,
+          page: 0,
+          pageCount: 2,
+          hasOlder: true,
+          olderCursor: "old-cursor",
+          items: [createOwnerMessage("Previous latest page")],
+        })
+        .mockReturnValueOnce(pendingPage.promise)
+        .mockResolvedValueOnce({
+          revision: 2,
+          page: 0,
+          pageCount: 1,
+          hasOlder: false,
+          items: [refreshedMessage],
+        });
+
+      render(<App />);
+      await user.click(
+        await screen.findByRole("button", { name: "Older messages" }),
+      );
+      const cursorSignal = fetchConversationTimelineMock.mock.calls[1]![1];
+      if (change === "reconnect") {
+        currentEnvelope = createEnvelope([project], project.id, 2);
+        await act(async () => {
+          await streamHandlers?.onReady(2, 2);
+        });
+        expect(cursorSignal?.aborted).toBe(true);
+      } else {
+        await emitEvent({
+          type: "conversation.historyReplaced",
+          revision: 2,
+          scopedRevision: 2,
+          ...scope,
+        });
+        expect(cursorSignal?.aborted).toBe(true);
+      }
+      await act(async () => {
+        pendingPage.resolve({
+          revision: 2,
+          page: 1,
+          pageCount: 2,
+          hasOlder: false,
+          items: [createOwnerMessage("Stale cursor response")],
+        });
+      });
+
+      expect(await screen.findByText(refreshedMessage.body)).toBeVisible();
+      expect(
+        screen.queryByText("Stale cursor response"),
+      ).not.toBeInTheDocument();
+      expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
+        { ...scope, page: 0 },
+        expect.any(AbortSignal),
+      );
+    },
+  );
+
   test("replays a settled workgroup turn against the initial active snapshot", async () => {
     const notifications = mockBrowserNotifications();
     setDocumentVisibility("hidden");
@@ -2668,12 +2962,13 @@ describe("OwnerFlow live shell", () => {
     }
   }, 15_000);
 
-  test("loads temporary conversation history with the session scope", async () => {
+  test("loads the only open temporary conversation while the runtime is starting", async () => {
     const temporaryHistory: Message = {
       ...createOwnerMessage("Temporary page content"),
       id: "temporary-page-message",
     };
     const session = createTemporarySession({
+      status: "Unknown",
       conversation: {
         id: "temporary-page-conversation",
         kind: "temporary",
@@ -2684,6 +2979,10 @@ describe("OwnerFlow live shell", () => {
       },
     });
     currentEnvelope = createEnvelope([], "", 1, [session]);
+    currentEnvelope.state.runtime = {
+      status: "starting",
+      message: "Checking Coordinator status",
+    };
 
     render(<App />);
 

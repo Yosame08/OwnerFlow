@@ -73,6 +73,8 @@ function conversationLiveStatus(
   }
 
   switch (agent?.status) {
+    case "Unknown":
+      return { label: "Unknown", tone: "status" };
     case "Action required":
       return { label: "Action required", tone: "queued" };
     case "Interrupting":
@@ -96,6 +98,8 @@ function conversationLiveStatus(
   }
 
   switch (temporarySession?.status) {
+    case "Unknown":
+      return { label: "Unknown", tone: "status" };
     case "Action required":
       return { label: "Action required", tone: "queued" };
     case "Interrupting":

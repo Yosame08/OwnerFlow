@@ -7,11 +7,15 @@ export interface ConversationTimelinePage {
   page: number;
   pageCount: number;
   items: TimelineItem[];
+  hasOlder?: boolean;
+  olderCursor?: string;
+  newerCursor?: string;
 }
 
 export interface TimelinePageAnchor {
   beforeItemId?: string;
   afterItemId?: string;
+  cursor?: string;
 }
 
 export class TimelinePageAnchorNotFoundError extends Error {
@@ -42,8 +46,9 @@ export function isPinnedTimelineItem(item: TimelineItem): boolean {
 
 export function visibleConversationTimeline(
   items: readonly TimelineItem[],
+  showLatestReasoning = true,
 ): TimelineItem[] {
-  const lastItem = items.at(-1);
+  const lastItem = showLatestReasoning ? items.at(-1) : undefined;
   return items.filter(
     (item) =>
       item === lastItem ||

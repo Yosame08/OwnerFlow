@@ -57,6 +57,7 @@ export interface GitCheckoutStatus {
 }
 
 export type AgentStatus =
+  | "Unknown"
   | "Active"
   | "Idle"
   | "Waiting for Owner"
@@ -752,6 +753,7 @@ export interface TemporarySessionEffectivePolicy {
 }
 
 export type TemporarySessionStatus =
+  | "Unknown"
   | "Creating"
   | "Not started"
   | "Idle"

@@ -226,8 +226,12 @@ export async function fetchConversationTimeline(
   });
   if (request.projectId) query.set("projectId", request.projectId);
   if (request.sessionId) query.set("sessionId", request.sessionId);
-  if (request.beforeItemId) query.set("beforeItemId", request.beforeItemId);
-  if (request.afterItemId) query.set("afterItemId", request.afterItemId);
+  if (request.cursor) {
+    query.set("cursor", request.cursor);
+  } else {
+    if (request.beforeItemId) query.set("beforeItemId", request.beforeItemId);
+    if (request.afterItemId) query.set("afterItemId", request.afterItemId);
+  }
   return getJson<ConversationTimelinePage>(
     "/api/conversation-timeline?" + query.toString(),
     "Failed to load conversation page",
